@@ -164,8 +164,46 @@ Validation rules the registries enforce (worth keeping either way):
   session had expired (`npm whoami` → 401), and the browser tab reports `Token
   expired` on a CLI code that is already spent, which is harmless once
   `npm whoami` answers.
+- 2026-11-25 — v1.4.2 published, recorded late (the version commit `9604c57`
+  carries its own notes): two correctness releases found by comparing the pill
+  against Paseo 0.17.2's turn stats on the same turn — the cache hit rate infers
+  the counter shape once per turn rather than per model call (one cache-cold call
+  in a separate-counter turn dropped its cache reads from the denominator while
+  keeping them in the numerator: 86% printed for a 76% turn), and a partly
+  observed turn claims neither a whole-turn rate nor a prefill (after a reload or
+  reconnect the clock keeps the turn's real boundary while the tokens cover only
+  what is watched: 4.87 tok/s printed on a 36 tok/s turn, `prefill` reporting the
+  attach). No smoke test was recorded at the time; the v1.5.0 cycle's installs
+  both resolved this line of code `running`.
+- 2026-12-06 — v1.5.0 published: prompt processing tok/s behind an opt-in `β`
+  switch (issue #7), plus the instruments that measured it. `prefill / TTFT` no
+  longer divides the whole prompt by TTFT — that read 75k tok/s on a turn whose
+  prompt the cache had already served — and `prompt tok/s β` / `cache load β`
+  appear only with `promptSpeed` on, refusing any window that is not one model
+  call reading one prompt (see the 1.5.0 section below for the rules and the
+  measurements). Under it: a `Diagnostics` setting keeping the last 80 raw usage
+  payloads with a per-turn audit against them, and
+  `scripts/verify-against-db.mjs` reconciling an exported turn with OpenCode's own
+  rows — including `time.firstToken`, which measures prompt throughput without an
+  estimate. Measured after the review round: replayed first windows within
+  0.02–0.25% of the provider's rows over five windows of two models, the pooled
+  row 0.5% low over a dense 96-call window and 3.4x low over an hour with idle
+  stretches in it, and a 50–126x ratio between the prompt and cache-load rows
+  across four sessions of 719–2725 calls. It stays a beta on purpose: live traces
+  are unobtainable (Paseo 0.18.2 cannot start an OpenCode agent since opencode
+  2.4.4 moved its API under `/api/*` behind the server password), so delivery
+  latency on top of a real TTFT is unmeasured, and a turn whose cache-counter
+  shape cannot be proved prints that instead of a bare rate. Verified at 163
+  tests; `npm whoami` was 401 again, and the publish needed a second `/auth/cli/`
+  link after the first CLI code went stale in the browser tab. Both smoke installs
+  came back `running` (npm at 1.5.0, git at `db816ac`), the published tarball
+  carries the `β` rows and `assets/icon.png`, and the listing stays pinned at 1.4.2
+  until the bot's bump PR merges.
 
-## Unreleased
+## 1.5.0 — prompt processing tok/s (β), and the instruments that measured it
+
+Published 2026-12-06. Kept as a section rather than only a history line because
+the caveats are the feature: what each row divides, and what it refuses.
 
 - Diagnostics for a rate that cannot be true (issue: the pill showed
   `≈135 tok/s`, and 201 tok/s, on a local model that measures 56–70). Nothing
