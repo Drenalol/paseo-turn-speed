@@ -19,12 +19,15 @@
     "client/team.ts",
     "client/links.ts",
     "client/lifecycle.ts",
+    "client/trace.ts",
     "client/pill.tsx",
     "client/meter.test.ts",
     "client/format.test.ts",
     "client/team.test.ts",
     "client/links.test.ts",
     "client/lifecycle.test.ts",
-    "client/pill.test.ts"
+    "client/trace.test.ts",
+    "client/pill.test.ts",
+    "client/store.test.ts"
   ]
 }

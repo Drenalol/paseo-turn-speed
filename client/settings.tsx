@@ -172,6 +172,19 @@ export function makeSettingsScreen(onSaved: () => void): ComponentType<PluginSur
             />
           </SettingsCard>
         </SettingsSection>
+        <SettingsSection
+          title="Diagnostics"
+          info="Every number in the popover is derived. Diagnostics shows the inputs instead: the usage payloads as they arrived, the baselines each difference was taken against, and the red flags where the turn's own numbers cannot hold at once. Read by scripts/verify-against-db.mjs against the provider's records."
+        >
+          <SettingsCard>
+            <SettingsSwitch
+              label="Usage trace in the popover"
+              hint="Adds the raw payload lines, the call count behind each step, and an export for the verification script. Costs nothing when off, and changes no measurement."
+              value={values.diagnostics}
+              onValueChange={(v) => save({ diagnostics: v })}
+            />
+          </SettingsCard>
+        </SettingsSection>
         <SettingsSection title="Calibration" info="Learned per model from real usage: chars per output token, blended 0.7/0.3 and clamped to 2..8.">
           <SettingsCard>
             {calibration.length === 0 ? (

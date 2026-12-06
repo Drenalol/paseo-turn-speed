@@ -15,8 +15,9 @@ does report usage. Reasoning models whose provider subtracts thinking from the
 reported output are detected automatically; their rates include an estimate of
 the thinking tokens (streamed reasoning characters converted with a measured
 reasoning-specific chars/token ratio), and the popover shows it as a separate
-`thinking ≈` line. The verdict is per model: switching models or a provider
-config that starts including thinking revokes it, so nothing is double-counted.
+`thinking ≈` line. The verdict is per model and remembered across reloads:
+switching models or a provider config that starts including thinking revokes it,
+so nothing is double-counted.
 
 Options live under Settings → Plugins → Turn speed: what the pill leads with
 (live estimate, decode-window average, or whole-turn rate, switchable from the

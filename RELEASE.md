@@ -164,3 +164,71 @@ Validation rules the registries enforce (worth keeping either way):
   session had expired (`npm whoami` → 401), and the browser tab reports `Token
   expired` on a CLI code that is already spent, which is harmless once
   `npm whoami` answers.
+
+## Unreleased
+
+- Diagnostics for a rate that cannot be true (issue: the pill showed
+  `≈135 tok/s`, and 201 tok/s, on a local model that measures 56–70). Nothing
+  about the pill's headline number or its display rules changed: this is the
+  instrument that catches the accounting lying, not a new measurement.
+  A setting (`Diagnostics`, off by default) keeps the last 80 raw usage payloads
+  with what was subtracted from them; the turn popover audits each turn against
+  them and prints red flags; `scripts/verify-against-db.mjs` reconciles the
+  exported trace with OpenCode's own rows, read read-only out of
+  `~/.local/share/opencode/opencode.db` (`node:sqlite`, `sqlite3` CLI as
+  fallback). It reports a band — tokens over the whole call span (floor) and
+  over the seconds reasoning provably streamed (ceiling) — because that is what
+  the rows prove; a pill above the ceiling is impossible rather than arguable.
+  `--replay` runs the real `reduceMeter` over events rebuilt from those rows in
+  each payload shape a host can deliver.
+  Measured on the reported session: band 56–70 tok/s, the popover's own `≈ live`
+  number agreed, its decode-window average did not. Replaying a 12-call window
+  reproduced the mechanism: a usage payload that arrives before the plugin has
+  seen the counters subtracts them from zero, so the session's accumulated
+  history enters the turn — 54k tokens charged where 5.9k were generated, a
+  whole-turn rate of 632 tok/s where the calls measured 64–80. A live turn
+  captured with the setting on then separated three causes rather than one: that
+  history payload (9x tokens, 89x prompt and cache reads), a fresh model identity
+  with no exclusion verdict (67 reasoning tokens of 473 dropped, rate 14% short),
+  and the learned chars/token ratio mis-reading the text kind (5.0 characters per
+  token on Russian prose against a stored 3.29, live 43% high). Observed from the
+  start of a turn, the same comparison scores the meter 0.83–1.00x on decode time
+  and 0.97x on tokens: the windows are honest about the time they were given.
+  With the setting on, every finished turn also dumps its trace to the plugin's
+  stdout (`turn-speed: trace {…}`, in the desktop app's log), so the
+  reconciliation needs no screen, and `--trace` windows the provider's rows by
+  the turn the export names — clamped to `seededFrom`, because calls the plugin
+  never saw are not its doing.
+- Accounting fixed for the two causes the instruments found (the pill's headline
+  number and its display rules are untouched; this is what feeds it).
+  1. A usage payload with no baseline credits nothing. It was read as
+     `out − 0`, i.e. the session's whole history: measured 87 550 output tokens
+     and 31M cache reads arriving as one step's work, `estTokens` 90 697 where
+     the turn generated ~1.9k, and the live number — which samples `estTokens` —
+     jumping to the plausibility cap and falling back when a new message was sent
+     into a running turn. The payload now sets the baseline, says so in the log
+     (`usage baseline seeded … partial=`), and marks the turn partly observed only
+     when its own numbers cannot describe the stretch the plugin watched (more
+     output than the turn's clock could decode, more prompt than its context):
+     a healthy session that simply had no usage before the attach keeps its
+     whole-turn rate.
+  2. Rejected bursts are separated by why. `too-short` is this turn's work in a
+     window with no rate resolution and stays in the totals; `too-fast` is a burst
+     no window could decode — an interrupted message's usage landing in the next
+     turn, history nobody seeded — and now goes to `refused`, out of `estTokens`,
+     the whole-turn rate and the live samples. `reason=` appears in the log line,
+     `unmeasured`/`refused` in the popover.
+  3. A step cannot prompt more than the context the same payload reports; the
+     excess is refused and `promptClamped` is recorded so the audit reports the
+     claim it refused (`claim clamped`) instead of a step that looks possible.
+  4. A model's thinking-exclusion verdict is remembered per model in
+     `meter-state.json` beside the chars/token calibration and handed back with
+     the model identity, so the first turn after a reload keeps crediting its
+     reasoning; an unknown verdict is now a state of its own
+     (`thinkingVerdictKnown`) and the audit reports the reasoning characters a
+     turn streamed without ever receiving tokens for them.
+  Verified at 147 tests: the two tests that pinned the defect now pin the guard
+  ("a payload with no baseline is a baseline, not work"), plus coverage for both
+  refusal reasons, the prompt clamp, and the verdict round trip through the host.
+  `verify-against-db --replay` reports `unmeasured` and `refused` per variant,
+  and fails a variant that credits more than the window generated.

@@ -6,6 +6,7 @@ import {
   initialMeterState,
   reduceMeter,
   summarizeTurn,
+  MAX_TEXT_GAP_MS,
   REASONING_CHARS_PER_TOKEN,
   type MeterState,
 } from "./meter";
@@ -13,7 +14,12 @@ import {
 const CPT = 4;
 
 function startTurn(state: MeterState = initialMeterState(), at = 0): MeterState {
-  return reduceMeter(state, { t: "turn_started", at, turnId: "t1" });
+  // A real attach reads the provider's counters before believing any difference
+  // (index.client.tsx seeds from `agent.lastUsage`); a payload that arrives with
+  // no such reading can only be a baseline. Tests that mean to measure work
+  // state that reading — one zeroed payload, and the next one is a difference.
+  const seeded = reduceMeter(state, { t: "usage", at, usage: {} });
+  return reduceMeter(seeded, { t: "turn_started", at, turnId: "t1" });
 }
 
 test("snapshot text growth counts only the new characters", () => {
@@ -300,8 +306,12 @@ test("a step faster than physically plausible is absorbed into the baseline", ()
   s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "x".repeat(230) });
   s = reduceMeter(s, { t: "usage", at: 2600, usage: { output: 1200 } });
   assert.equal(s.steps.length, 0);
-  assert.deepEqual(s.stepRejected, { tokens: 1200, windowMs: 1600 });
+  assert.deepEqual(s.stepRejected, { tokens: 1200, windowMs: 1600, reason: "too-fast" });
   assert.equal(s.prevUsageOut, 1200);
+  // Refused, not parked: those tokens belong to no window the plugin observes,
+  // so they enter neither the totals nor any rate.
+  assert.equal(s.implausibleTokens, 1200);
+  assert.equal(s.unattributedTokens, 0);
   // The real step continues: window and characters were not reset.
   assert.equal(s.liveChars, 230);
   assert.equal(s.stepFirstTextAt, 1000);
@@ -312,6 +322,8 @@ test("a step faster than physically plausible is absorbed into the baseline", ()
   assert.equal(s.stepRejected, null);
   const sum = summarizeTurn(s, CPT, 3600);
   assert.equal(sum.outTokens, 60);
+  assert.equal(sum.estTokens, 60, "the refused burst is none of this turn's tokens");
+  assert.equal(sum.implausibleTokens, 1200);
 });
 
 test("text keys survive turn boundaries", () => {
@@ -485,6 +497,10 @@ test("a turn discovered mid-flight claims no prefill and no whole-turn rate", ()
     observedFrom: 80_000,
   });
   s = reduceMeter(s, { t: "text", at: 81_000, key: "m1", text: "x".repeat(400) });
+  // What the attach does before any difference is believed: read the counters
+  // as they already stand, so the payload below is a difference and not the
+  // session's history.
+  s = reduceMeter(s, { t: "usage", at: 82_000, usage: { output: 20, input: 10, cached: 0 } });
   s = reduceMeter(s, { t: "usage", at: 85_000, usage: { output: 100, input: 50 } });
   const sum = summarizeTurn(s, CPT, 90_000);
   assert.equal(sum.partial, true);
@@ -817,14 +833,19 @@ test("an open step's running window counts in the decode rate", () => {
   // Closed step: 10 reported tokens over a 100ms window.
   s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(40) });
   s = reduceMeter(s, { t: "usage", at: 1100, usage: { output: 10 } });
-  // Current step: a long early reasoning stream, still open 40s later. Its
-  // estimated tokens sit in the totals, so its running window must sit in
-  // the decode denominator — dividing them by the closed 100ms window alone
-  // used to print a >10k tok/s burst on the pill.
+  // Current step: a long reasoning stream delivered at 2000. Its estimated
+  // tokens sit in the totals, so a running window must sit in the decode
+  // denominator too — dividing them by the closed 100ms window alone used to
+  // print a >10k tok/s burst on the pill. What the window may not do is keep
+  // growing after the text stopped arriving: it runs to the last character
+  // plus one text gap, which is what keeps a turn left sitting on a prompt at
+  // a plausible number instead of sliding to 0.3 tok/s. A reasoning block
+  // delivered in one bulk still implies more than the plausibility cap here,
+  // and the pill shows nothing rather than that.
   s = reduceMeter(s, { t: "text", at: 2000, key: "r1", text: "t".repeat(4000), kind: "reasoning" });
   const sum = summarizeTurn(s, CPT, 42000);
-  assert.equal(sum.decodeMs, 40100);
-  assert.equal(sum.tokPerSecDecode, (10 + 4000 / REASONING_CHARS_PER_TOKEN) / 40.1);
+  assert.equal(sum.decodeMs, 100 + MAX_TEXT_GAP_MS);
+  assert.equal(sum.tokPerSecDecode, (10 + 4000 / REASONING_CHARS_PER_TOKEN) / 2.1);
 });
 
 test("calibration pairs only visible characters with output tokens", () => {
@@ -1145,6 +1166,104 @@ test("a window too short to measure keeps its tokens without a rate", () => {
   assert.equal(Math.round(sum.tokPerSecDecode ?? 0), 100);
 });
 
+/**
+ * The failure `scripts/verify-against-db.mjs --replay` reproduces from real
+ * rows: a usage payload arriving before the plugin has ever seen the provider's
+ * counters subtracts them from nothing, which returns the whole session — 87 550
+ * output tokens and 31M cache reads credited in one measured step. Such a
+ * payload is now read as a baseline and credits nothing. The turn loses whatever
+ * it had produced before that instant and says so (`partial`, no whole-turn
+ * rate): an undercount that admits it beats a number that invents work.
+ */
+test("a payload with no baseline is a baseline, not work", () => {
+  const history = { output: 51_000, input: 203_000, cached: 16_744_000 };
+  let s = reduceMeter(initialMeterState(), { t: "turn_started", at: 0, turnId: "t1" });
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "x".repeat(800) });
+  s = reduceMeter(s, { t: "text", at: 3000, key: "m1", text: "x".repeat(1_600) });
+  s = reduceMeter(s, { t: "usage", at: 4000, usage: { ...history, ctxUsed: 60_000, ctxMax: 262_144 } });
+
+  assert.equal(s.steps.length, 0, "the payload opens no window");
+  assert.equal(s.unattributedTokens, 0, "and parks no tokens in the totals either");
+  assert.equal(s.implausibleTokens, 0, "it is not a burst, it is simply not this turn's work");
+  assert.equal(s.usageSeen, true);
+  assert.equal(s.lastUsageEvent?.outcome, "seeded");
+  assert.equal(s.prevUsageOut, 51_000, "its own values become the baseline");
+  assert.equal(s.seededFrom, 4000, "watching effectively began here");
+  const before = summarizeTurn(s, CPT, 4000);
+  assert.equal(before.partial, true);
+  assert.equal(before.tokPerSecTurn, null, "a turn with an unobserved start claims no rate");
+  assert.equal(before.outTokens, null, "nothing real was reported yet");
+
+  s = reduceMeter(s, { t: "text", at: 5000, key: "m2", text: "y".repeat(400) });
+  s = reduceMeter(s, {
+    t: "usage",
+    at: 6000,
+    usage: {
+      output: history.output + 100,
+      input: history.input + 200,
+      cached: history.cached + 5_000,
+      ctxUsed: 60_200,
+      ctxMax: 262_144,
+    },
+  });
+  const sum = summarizeTurn(s, CPT, 6000);
+  assert.equal(s.steps.length, 1);
+  assert.equal(s.steps[0].outTokens, 100, "counters are cumulative: the next delta is real work");
+  assert.equal(sum.outTokens, 100);
+  assert.equal(sum.unattributedTokens, 0);
+  assert.equal(sum.implausibleTokens, 0);
+});
+
+test("a step cannot claim more prompt than the context it reported", () => {
+  let s = startTurn();
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "x".repeat(400) });
+  s = reduceMeter(s, { t: "text", at: 6000, key: "m1", text: "x".repeat(800) });
+  s = reduceMeter(s, {
+    t: "usage",
+    at: 6100,
+    usage: { output: 100, input: 30_000, cached: 900_000, ctxUsed: 40_000, ctxMax: 262_144 },
+  });
+  // 900k of cache reads against the 40k context the same payload reports: two
+  // calls' counters summed, or history. One context window is all of it that can
+  // be this call's prompt, and the hit rate stops describing a fiction.
+  const step = s.steps[0];
+  assert.equal(step.inputTokens, 30_000, "new input is the part that can be accounted for");
+  assert.equal(step.cachedTokens, 10_000, "the context that was left, not 900k");
+  assert.equal(s.lastUsageEvent?.promptClamped, true);
+  assert.equal(s.lastUsageEvent?.dCached, 900_000, "the claim itself stays in the trace");
+});
+
+test("the same calls measure the turn once the counters were seen first", () => {
+  const history = { output: 51_000, input: 203_000, cached: 16_744_000 };
+  // What the plugin does on attach: read the counters as they already stand,
+  // outside any turn, so the first payload of the turn is a difference.
+  let s = reduceMeter(initialMeterState(), { t: "usage", at: -1000, usage: history });
+  s = startTurn(s, 0);
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "x".repeat(800) });
+  s = reduceMeter(s, { t: "text", at: 3000, key: "m1", text: "x".repeat(1_600) });
+  s = reduceMeter(s, {
+    t: "usage",
+    at: 4000,
+    usage: { output: history.output + 100, input: history.input + 200, cached: history.cached + 5_000 },
+  });
+  s = reduceMeter(s, { t: "text", at: 5000, key: "m2", text: "y".repeat(400) });
+  s = reduceMeter(s, {
+    t: "usage",
+    at: 6000,
+    usage: {
+      output: history.output + 200,
+      input: history.input + 400,
+      cached: history.cached + 9_000,
+    },
+  });
+
+  const sum = summarizeTurn(s, CPT, 6000);
+  assert.equal(s.unattributedTokens, 0);
+  assert.equal(sum.outTokens, 200);
+  assert.equal(sum.cachedTokens, 9_000);
+  assert.equal(sum.steps, 2);
+});
+
 test("a delegation spanning an open step is parked out of the decode window", () => {
   let s = startTurn(initialMeterState(), 0);
   s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "x".repeat(400) });
@@ -1176,4 +1295,48 @@ test("a delegation overlapping a tool call is subtracted once", () => {
   // 2000..10000 is one parked stretch (8 s), not 8 s + 6 s: what is left of
   // the step's generation stays as its window.
   assert.equal(s.steps[1].decodeMs, 200);
+});
+
+test("a window too short to resolve a rate keeps its tokens and says which refusal it was", () => {
+  let s = startTurn();
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "x".repeat(400) });
+  // 20 tokens over a 10 ms window: no rate resolution at all, but they were
+  // generated here, so they stay in the turn's totals.
+  s = reduceMeter(s, { t: "usage", at: 1010, usage: { output: 20 } });
+  assert.deepEqual(s.stepRejected, { tokens: 20, windowMs: 10, reason: "too-short" });
+  assert.equal(s.unattributedTokens, 20);
+  assert.equal(s.implausibleTokens, 0, "nothing about this burst is impossible");
+  const sum = summarizeTurn(s, CPT, 1010);
+  assert.equal(sum.unattributedTokens, 20);
+  assert.equal(sum.tokPerSecDecode, null, "a turn of nothing but unmeasurable windows has no rate");
+});
+
+test("a model's remembered thinking verdict is in force from its first step", () => {
+  // What the host does after a reload: hand the meter the model and what that
+  // model taught the plugin earlier. Without it the first turn of every session
+  // streams thinking that no figure accounts for.
+  let s = reduceMeter(initialMeterState(), {
+    t: "model_changed",
+    model: "local/1337",
+    rememberedExcluded: true,
+  });
+  assert.equal(s.thinkingExcluded, true);
+  assert.equal(s.thinkingVerdictKnown, true);
+  assert.equal(s.thinkingExcludedModel, "local/1337");
+
+  s = startTurn(s, 0);
+  s = reduceMeter(s, { t: "text", at: 500, key: "r1", text: "t".repeat(2400), kind: "reasoning" });
+  s = reduceMeter(s, { t: "text", at: 3000, key: "m1", text: "a".repeat(30) });
+  s = reduceMeter(s, { t: "usage", at: 3100, usage: { output: 47 } });
+  assert.equal(
+    summarizeTurn(s, CPT, 3100).thinkingTokens,
+    2400 / REASONING_CHARS_PER_TOKEN,
+    "the session's first step is measured like any later one",
+  );
+
+  // A model nothing was ever recorded for stays unknown rather than assuming
+  // its thinking lives inside `output`.
+  const other = reduceMeter(s, { t: "model_changed", model: "other" });
+  assert.equal(other.thinkingExcluded, false);
+  assert.equal(other.thinkingVerdictKnown, false);
 });

@@ -34,6 +34,7 @@
     "typecheck": "tsc --noEmit",
     "test": "tsc -p tsconfig.test.json && node --test \".tmp-test/*.test.js\"",
     "check:client": "node scripts/check-client-bundle.mjs",
+    "verify:db": "node scripts/verify-against-db.mjs",
     "verify": "npm run typecheck && npm test && npm run check:client"
   },
   "devDependencies": {

@@ -21,6 +21,10 @@ export const preferences = defineSettings({
     showCacheInPill: z.boolean().default(false),
     /** How the provider reports cache reads relative to the prompt counter. */
     cacheCounting: z.enum(["auto", "inclusive", "separate"]).default("auto"),
+    /** Show the raw usage payloads and the red-flag audit in the popover: what
+     * the provider reported, what each difference bought, and which of the
+     * turn's numbers cannot be true at the same time. */
+    diagnostics: z.boolean().default(false),
     /** Usage steps implying a faster decode than this are misattributed
      * (late usage from a previous message) and get dropped from the turn. */
     maxPlausibleTokPerSec: z.number().int().min(50).max(100000).default(400),
@@ -31,7 +35,7 @@ export type Preferences = z.output<typeof preferences.schema>;
 
 export const DEFAULT_PREFERENCES: Preferences = preferences.schema.parse({});
 
-/** Machine-written document: per-model chars/token calibration. */
+/** Machine-written document: what the plugin learned per model. */
 export const meterState = defineSettings({
   id: "meter-state",
   scope: "host",
@@ -39,6 +43,10 @@ export const meterState = defineSettings({
   schema: z.object({
     /** model id -> chars per output token, clamped to 2..8. */
     calibration: z.record(z.string(), z.number().min(1).max(12)).default({}),
+    /** model id -> whether that model keeps thinking out of `output`.
+     * Without this the first turn after every reload measured the same model
+     * as if its verdict had never been learned. */
+    thinkingExcluded: z.record(z.string(), z.boolean()).default({}),
   }),
 });
 

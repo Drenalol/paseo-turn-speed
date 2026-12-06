@@ -123,6 +123,14 @@ provider config) — it feeds the `context 34k / 131k` line in the popover.
   turn, a 20 s `sleep` inside a step window printed 2.3 tok/s for 2.2 s of
   actual decoding, and a parent waiting on a subagent printed 0.17 tok/s over a
   20 minute window.
+  A window that is still open stops at the last streamed character plus one 2 s
+  text gap rather than running to now: a step that generates nothing is not
+  decoding, so a stretch the meter cannot see — a request whose event was lost,
+  a call the host never reported — cannot drain the average (measured: 0.28
+  tok/s on a turn left sitting on a prompt for a few minutes, 37 tok/s for the
+  same turn with the window held at the last character). Both rates therefore
+  step *up* at the moment a wait closes: the parked seconds leave the
+  denominator while the tokens the model had already produced stay in it.
 - **Whole-turn tok/s** — optional alternative basis in settings: tokens over
   turn time minus everything the agent was not generating for — blocked on you,
   delegated to subagents, or waiting on a tool. It stays at or below the decode
@@ -140,12 +148,21 @@ provider config) — it feeds the `context 34k / 131k` line in the popover.
 - **Steps · gaps** — the `gaps` figure is the wall time between steps that no
   window claimed. With tool calls parked it holds only what is genuinely
   unattributed: the argument tail, a prefill the provider did not report.
+  With Diagnostics on, the popover also separates the two token refusals: work
+  whose window had no rate resolution (`unmeasured`) and bursts that no window
+  could have decoded at the plausibility cap (`refused`, in no total and no rate).
 - **Waiting for you** — when the model asks a question or waits for a permission
   or plan approval it is asleep until you answer. Those intervals are taken from
   the provider's permission/question requests (and restored from agent snapshots
   after reloads and reconnects), and are removed from decode windows and the
   whole-turn rate. `turn time` stays wall-clock; the popover shows a separate
   `waiting for you` row and the pill switches to a ⏸ icon meanwhile.
+  While a request waits, the daemon sends no further agent update at all
+  (measured: 13 minutes with `updatedAt` frozen), so the request the plugin
+  happened to miss is not repeated: the pause is therefore derived from the set
+  of open requests and re-derived from every agent snapshot, which is what
+  brings it back after a plugin reload or a subscription gap. Every transition
+  is logged as `turn-speed: wait on/off` and `turn-speed: snapshot … requests`.
 - **Delegation to subagents** — while the agent's work runs in subagents, the
   parent's own model produces nothing, so that stretch is removed from both of
   its rates like a user wait. A subagent's reply reaching the parent is
@@ -188,7 +205,14 @@ provider config) — it feeds the `context 34k / 131k` line in the popover.
   so a protocol field is a one-line change to the client's usage mapper.
 - **Live number inside a model call** — real tokens only arrive at the end of a
   call, so the live value estimates tokens from characters over a 1/2/5 s
-  smoothing window and is marked `≈` until the call's usage lands.
+  smoothing window and is marked `≈` until the call's usage lands. The window
+  never reaches across a parked stretch: a user wait, a delegation and a tool
+  call all end it, because the tokens a provider reports when the wait closes
+  were generated before it, and dividing them by the milliseconds after it
+  reads as a burst (measured: 300 tokens landing one instant after a tool
+  return printed 283 tok/s while the model streamed near 100). So after a wait
+  the live value goes quiet for one window and the pill shows the decode-window
+  average until text is streaming again.
 - **Implausible rates are dropped** — a step implying a decode faster than the
   configured limit (default 400 tok/s) cannot have happened on your hardware;
   it is almost always the previous (interrupted) message's usage arriving late.
@@ -204,19 +228,130 @@ provider config) — it feeds the `context 34k / 131k` line in the popover.
   characters per token (measured against per-step reasoning-token ground truth),
   so `thinking ≈` divides streamed reasoning characters by that instead of the
   visible-text calibration.
-- **The exclusion verdict belongs to its model** — detecting that a provider
-  subtracts thinking from `output` is a property of the model behind the agent.
-  Switching models revokes the verdict immediately; a provider config change
+- **The exclusion verdict belongs to its model — and is remembered** — detecting
+  that a provider subtracts thinking from `output` is a property of the model
+  behind the agent, so it is stored per model next to the chars/token
+  calibration. Switching to another model swaps in that model's own verdict, or
+  leaves it unknown if nothing was recorded for it; a provider config change
   under the same model (thinking suddenly inside `output`) is caught after
   three consecutive contradicting steps, and heavy-thinking evidence re-arms it
-  the next step. When the agent's model identity is never reported, the verdict
-  is never permanent: each new turn re-derives it from fresh evidence.
+  the next step. Forgetting the verdict was measured: the first turn of a fresh
+  session lost 67 of the 473 output tokens it reported, printed a rate 14% below
+  the band's floor, and read `≈ live` 43% high because the reasoning characters
+  stayed in the denominator.
 
   Caveats: providers that never send usage cannot be judged at all (there is
   nothing to compare the reasoning text against), and for them a reasoning
   block delivered in one bulk after the answer text started is deliberately
   left out of the character estimate — a bulk tells when it arrived, not how
-  long it took to generate. Such turns can be undercounted.
+  long it took to generate. Such turns can be undercounted, and the diagnostics
+  say so rather than printing the low number quietly.
+- **A usage payload with no baseline is read as a baseline** — every token number
+  comes from subtracting the counters seen last time, so the first payload after
+  an attach that never saw the counters subtracts them from zero. On a long
+  OpenCode session that difference is the whole session: replaying a real 12-call
+  window through this plugin's own meter put 54k tokens into a turn that
+  generated 5.9k, and its whole-turn rate read 632 tok/s where the calls
+  themselves measured 64–80 tok/s (see [Diagnostics](#diagnostics)). Such a
+  payload now credits nothing: it becomes the baseline, the turn counts as partly
+  observed (so no whole-turn rate is claimed), and the next payload's difference
+  is real work because provider counters only move forward. `delta()` treats a
+  counter that went down the same way, for the same reason: a restarted counter
+  has no previous value to subtract.
+- **A burst no window could decode is refused, not averaged** — an implied rate
+  above the plausibility cap means the tokens cannot belong to the window the
+  plugin watched: an interrupted message's usage landing inside the next turn, or
+  session history in a payload nobody seeded. Those tokens go to a separate
+  `refused` counter, out of every total and rate, including the live number that
+  samples tokens as it goes. A window merely too short to resolve a rate
+  (`< 100 ms`) holds this turn's real work, so its tokens stay in the totals as
+  `unmeasured`. The two refusals are counted, logged and displayed apart: only
+  one of them means the meter was handed someone else's tokens.
+- **One call cannot prompt more than its context** — a payload claiming 31M cache
+  reads against the 164k context it reports summed two calls' counters or carried
+  history, so the excess is refused and the step's prompt and cache figures cover
+  one context window. The claim itself stays in the trace: refusing part of a
+  number is not a reason to hide it.
+
+## Diagnostics
+
+Settings → Plugins → Turn speed → **Diagnostics** keeps a trace of every raw
+usage payload the plugin was given for the last 80 updates (counters as they
+arrived, what was subtracted from them, the difference, and the window it was
+charged against). The turn popover then shows, per turn: how many payloads
+arrived and how they were accounted, the largest single step with its prompt
+size, how many model calls hid behind each usage payload, and red flags for the
+mistakes that were actually measured —
+
+- a payload that arrived with no baseline and was read as one (the first since
+  the plugin attached to this agent, or one that landed while no turn ran) —
+  nothing it claimed is in the totals, and the turn's numbers start there;
+- a step whose prompt exceeded the model's context, which no provider can report
+  and only a sum of counters can produce, and the payloads whose claim was cut
+  down to one context window;
+- one payload closing several assistant messages, meaning its rate is a group
+  average over calls rather than a decode speed;
+- a thinking estimate larger than the output the provider counted for the turn,
+  and reasoning characters the turn never received any tokens for because the
+  model's thinking verdict is still unknown;
+- decode and live disagreeing by more than 1.8× while the live number is the
+  lower one — the character stream cannot lie about how fast it arrived.
+
+The popover also exports the whole trace as one line of JSON (`↳ export trace`),
+and with Diagnostics on every finished turn writes the same line to the plugin's
+log — for the desktop client that is the app log, which is how you read the
+numbers without a phone in hand:
+
+```bash
+npm run verify:db -- --latest --replay          # ground truth + replay of the meter
+npm run verify:db -- --session ses_x --trace turn.json
+# the script takes the log itself and uses its last turn
+npm run verify:db -- --session ses_x --trace ~/Library/Logs/Paseo/main.log
+grep -o 'turn-speed: \(trace\|audit\).*' ~/.paseo/daemon.log | tail   # server-side host
+```
+
+An exported trace names its own turn, so the script windows the database rows by
+that turn rather than by a wall-clock guess, and clamps to `seededFrom` when the
+plugin joined a turn in progress: calls the plugin never saw are not compared
+against its totals.
+
+The report states a band rather than a number, because that is what the rows
+prove: `output + reasoning` tokens over the whole span of the model's calls is
+the floor (prefill, queueing and tool runs all stay in the denominator), and the
+same tokens over only the seconds its reasoning blocks provably streamed is the
+ceiling. Any pill reading above the ceiling is not a difference of method.
+`--replay` then feeds the plugin's real reducer the same payload shapes a host
+can deliver (session-cumulative counters, per-call counters, and an attach with
+no baseline) and prints what the pill would have shown for each, so a wrong rate
+becomes reproducible in one command instead of waiting for a live turn.
+
+For reference, one local Qwen-class model on Apple Silicon measured **53–95
+tok/s** decode across turns (band per turn), with reasoning streaming at
+105–180 chars/s and 3.8–4.1 reasoning characters per reasoning token. Three
+separate things were found to move the pill's number, each measured against
+these rows:
+
+- a usage payload arriving before the plugin had seen the provider's counters
+  subtracted them from zero, and the session's whole history entered the turn:
+  9x the tokens, 89x the prompt and cache reads of a real 12-call window;
+- a model identity the plugin had just attached to had no exclusion verdict, so
+  the first turn of a fresh session lost its reasoning tokens outright (measured:
+  67 of 473, the rate 14% short and below the floor of the band);
+- the live number converts characters with the learned chars/token ratio, which
+  tracks the kind of text being written: 5.0 characters per token on Russian
+  prose against a stored 3.29 read the live rate 43% high. The streaming speed it
+  measures is real; the token count it infers inherits the calibration.
+
+The first two are what the accounting guards above close, and `--replay`'s
+`no-baseline` variant is their regression test: it now undercounts the turn it
+cannot see instead of printing the session's history as a speed. The third is a
+property of character-based estimation and stays visible as `≈` — no guard makes
+a token count out of characters more accurate than the text being written.
+
+Once a turn is observed from its start, the same comparison puts the decode
+window within 0.83–1.00x of the provable streaming time and the turn's token
+total within 0.97x of what the provider recorded — the arithmetic is right, the
+inputs it was handed are what lie.
 
 ## Settings (Settings → Plugins → Turn speed)
 
@@ -230,11 +365,13 @@ provider config) — it feeds the `context 34k / 131k` line in the popover.
 | Live smoothing window | 2 s | averaging window of the live tok/s |
 | Manual chars per token | off (auto-calibrated) | override the live character estimate |
 | Implausible rate limit | 400 tok/s | steps implying a faster decode are dropped as misattributed usage; no pill ever shows a rate above the limit |
+| Diagnostics | off | keep the raw usage payloads of the last 80 updates and audit the turn against them (see [Diagnostics](#diagnostics)) |
 
 ## Development
 
 ```bash
 npm run verify      # typecheck + unit tests + client-bundle check
+npm run verify:db -- --latest --replay   # what the pill said vs what the provider recorded
 paseo plugin reload turn-speed
 paseo plugin ls     # status of every installed plugin
 ```
@@ -291,7 +428,13 @@ check:client` runs the real Hermes syntax check too.
 - A tool call that was already running when the plugin attached is not parked:
   its `running` item predates the subscription, and timeline items carry no
   start timestamp to reconstruct it from. That stretch is charged to the turn
-  rather than guessed away.
+  rather than guessed away. A permission request in the same position is
+  recoverable, because the agent snapshot carries the open requests — but only
+  once a snapshot arrives: while a request waits, the daemon is silent.
+- After any parked stretch the live number needs a fresh smoothing window before
+  it appears again, so for up to 2 s after a tool call or an answer the pill
+  leads with the decode-window average instead of a live rate. That is the
+  deliberate cost of never dividing a wait's tokens by the milliseconds after it.
 - Every closed and dropped step is logged to the app log
   (`~/Library/Logs/Paseo/main.log`, prefix `turn-speed:`) if you want to audit
   where a number came from.

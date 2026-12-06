@@ -39,6 +39,13 @@
  * Usage deltas the plausibility guard rejects are not dropped: they land in
  * `unattributedTokens`, counted in token totals and the whole-turn rate
  * without a decode window of their own.
+ *
+ * Diagnostics: every accounted usage payload is also kept verbatim
+ * (`lastUsageEvent`: the provider's counters as they arrived, the baselines the
+ * deltas were taken against, the window they bought), and each step records how
+ * many distinct message ids streamed inside it (`StepRecord.messages`), because
+ * one usage payload can close several model calls. Recording changes no number:
+ * the same turn yields the same rates with the trace on or off.
  */
 
 /** A live-window text gap longer than this is treated as a stall. */
@@ -57,6 +64,10 @@ export const MIN_MEASURABLE_WINDOW_MS = 100;
 /** Message keys remembered across turns, so a snapshot of an older message
  * arriving late is recognised as "no growth" instead of a fresh text flood. */
 const MAX_TEXT_KEYS = 32;
+/** Distinct message ids one step can record. Only ever compared against a
+ * handful, and capped so a provider that streams under a new id per fragment
+ * cannot grow the meter state without bound. */
+const MAX_STEP_MESSAGES = 12;
 export const CAL_MIN = 2;
 export const CAL_MAX = 8;
 export const CAL_MIN_CHARS = 40;
@@ -128,9 +139,75 @@ export interface StepRecord {
   cacheWriteTokens: number;
   /** Prefill/TTFT measured on the first step only, else 0. */
   prefillMs: number;
+  /** Distinct assistant message ids whose text streamed inside this window.
+   * Usage arrives once per provider-side flush, not once per model call, so a
+   * value above 1 means this step averages several calls: its tokens are real
+   * but its window is a group of calls, not one call's decode. */
+  messages: number;
 }
 
 export type TurnPhase = "idle" | "running" | "completed" | "failed" | "canceled";
+
+/**
+ * One usage payload exactly as the meter accounted for it, kept for the
+ * diagnostics view and for `scripts/verify-against-db.mjs`.
+ *
+ * This is the raw side of every number the plugin prints: what the provider's
+ * counters said, what the meter had seen before them (the baselines), and what
+ * the difference bought. A `cold`-looking turn — the first payload carrying
+ * provider history because the baseline was still 0, or `restarted` counters
+ * whose whole value was counted as one step's work — is visible here and
+ * nowhere else.
+ */
+export interface UsageEvent {
+  /** 1-based sequence of accounted payloads for this agent. */
+  seq: number;
+  /** When the payload arrived. */
+  at: number;
+  /** Turn phase on arrival: anything but `running` accounted counters only. */
+  phase: TurnPhase;
+  /** Provider counters as they arrived (null = not reported). */
+  out: number | null;
+  in: number | null;
+  cached: number | null;
+  cacheWrite: number | null;
+  ctxUsed: number | null;
+  ctxMax: number | null;
+  /** The values the deltas above were taken against. */
+  baseOut: number;
+  baseIn: number;
+  baseCached: number;
+  baseCacheWrite: number;
+  /** What this payload contributed. */
+  dOut: number;
+  dIn: number;
+  dCached: number;
+  dCacheWrite: number;
+  /** A counter went down: the provider restarted it, so the meter counted the
+   * whole value instead of a difference. */
+  restarted: boolean;
+  /** `step` opened a decode window, `rejected` was kept without one,
+   * `absorbed` only moved the baselines, `seeded` was the first payload since
+   * attach and could only be believed as a baseline, not as work. */
+  outcome: "step" | "rejected" | "absorbed" | "seeded";
+  /** Why a payload opened no window: `too-fast` is a burst no window could
+   * decode — provider history, or another message's usage arriving late — and
+   * is not this turn's work at all; `too-short` is this turn's work in a window
+   * too small to have a rate. */
+  rejectReason: "too-fast" | "too-short" | null;
+  /** True when the claimed prompt was cut down to the context the payload
+   * itself reported: more than one context window cannot be new prompt. */
+  promptClamped: boolean;
+  /** Decode window the tokens were charged to; 0 unless outcome is `step`. */
+  windowMs: number;
+  /** Distinct message ids streaming inside the window (see `StepRecord.messages`). */
+  messages: number;
+  /** Characters behind the window, split by kind. */
+  chars: number;
+  reasoningChars: number;
+  /** Thinking verdict in force after this payload. */
+  thinking: boolean;
+}
 
 /** One completed interval of the model being blocked on the user
  * (question, permission prompt, plan approval). */
@@ -175,6 +252,11 @@ export interface MeterState {
   prevUsageIn: number;
   prevUsageCached: number;
   prevUsageCacheWrite: number;
+  /** True once a payload has been read as a baseline since attach. Before that
+   * no difference may be credited at all: subtracting the provider's counters
+   * from nothing yields everything the session ever produced, not this turn's
+   * work (measured: 87 550 output tokens credited in one step). */
+  usageSeen: boolean;
   steps: readonly StepRecord[];
   /** Characters streamed since the last step boundary (live estimate). */
   liveChars: number;
@@ -184,12 +266,29 @@ export interface MeterState {
   liveReasoningChars: number;
   /** Reasoning-only characters streamed this turn (⊆ totalChars). */
   totalReasoningChars: number;
-  /** Usage tokens the plausibility guard rejected, kept for whole-turn totals. */
+  /** Visible-text message ids streamed since the step boundary, deduplicated:
+   * how many model calls the usage payload closing this step covered. */
+  stepMessages: readonly string[];
+  /** Accounted usage payloads since attach, absorbed ones included. */
+  usageEvents: number;
+  /** The last payload accounted for, verbatim (see `UsageEvent`). */
+  lastUsageEvent: UsageEvent | null;
+  /** Real work whose window had no rate resolution (`too-short`): it stays in
+   * the turn's totals, it just never buys a displayed speed. */
   unattributedTokens: number;
+  /** Tokens refused as `too-fast`: the previous (interrupted) message's usage
+   * landing late, or provider history in a payload with no baseline. They are
+   * nobody's work in the observed turn, so they enter no total and no rate. */
+  implausibleTokens: number;
   /** Set once a step showed reasoning characters no `output` figure could
    * pay for: this provider excludes thinking from its reported output, so
    * rates add an estimate from the streamed reasoning text. */
   thinkingExcluded: boolean;
+  /** True once the plugin knows where this model's thinking tokens live: the
+   * evidence arrived, or an earlier session recorded it. False means the turn
+   * streams reasoning that no figure accounts for — the audit says so, because
+   * the number it prints is short by exactly that. */
+  thinkingVerdictKnown: boolean;
   /** Model id (`model_changed`) the verdict belongs to: an exclusion is a
    * provider-model property, so switching to a model that reports thinking
    * inside `output` must not double-count it. Null while the identity was
@@ -215,7 +314,7 @@ export interface MeterState {
   /** True once any real usage step landed during this turn. */
   sawUsage: boolean;
   /** Set when a usage delta was dropped as physically impossible. */
-  stepRejected: { tokens: number; windowMs: number } | null;
+  stepRejected: { tokens: number; windowMs: number; reason: "too-fast" | "too-short" } | null;
   /** Set on each usage step for the store to fold into calibration. */
   calibInput: { chars: number; tokens: number } | null;
   endedAt: number | null;
@@ -254,8 +353,9 @@ export type MeterAction =
   | { t: "tool_ended"; at: number }
   | { t: "turn_ended"; at: number; kind: "completed" | "failed" | "canceled"; usage?: UsageSnapshot; maxTokPerSec?: number; note?: string | null; turnId?: string | null; provisional?: boolean }
   /** The agent switched model (or its identity just became known): a
-   * thinking-exclusion verdict learned on another model must not carry. */
-  | { t: "model_changed"; model: string | null }
+   * thinking-exclusion verdict learned on another model must not carry, while
+   * the one this model taught the plugin in an earlier session must. */
+  | { t: "model_changed"; model: string | null; rememberedExcluded?: boolean | null }
   /** Drop the locally observed turn (epoch replacement, reconnect, reload). */
   | { t: "reset" };
 
@@ -282,13 +382,19 @@ export function initialMeterState(): MeterState {
     prevUsageIn: 0,
     prevUsageCached: 0,
     prevUsageCacheWrite: 0,
+    usageSeen: false,
     steps: [],
     liveChars: 0,
     totalChars: 0,
     liveReasoningChars: 0,
     totalReasoningChars: 0,
+    stepMessages: [],
+    usageEvents: 0,
+    lastUsageEvent: null,
     unattributedTokens: 0,
+    implausibleTokens: 0,
     thinkingExcluded: false,
+    thinkingVerdictKnown: false,
     thinkingExcludedModel: null,
     inclusionStreak: 0,
     userWaits: [],
@@ -355,6 +461,10 @@ function applyText(
   if (state.phase !== "running" || text.length === 0) return state;
   const { lens, tails, growth } = growText(state, key, text);
   if (growth <= 0) return state;
+  // Visible text carries the model call it belongs to; reasoning is keyed per
+  // turn, so only visible ids count towards "how many calls did this window
+  // cover".
+  const seen = isReasoning || state.stepMessages.includes(key);
   return {
     ...state,
     textLens: lens,
@@ -368,19 +478,26 @@ function applyText(
     lastTextAt: at,
     liveChars: state.liveChars + growth,
     totalChars: state.totalChars + growth,
+    stepMessages: seen
+      ? state.stepMessages
+      : [...state.stepMessages, key].slice(-MAX_STEP_MESSAGES),
     liveReasoningChars: isReasoning ? state.liveReasoningChars + growth : state.liveReasoningChars,
     totalReasoningChars: isReasoning ? state.totalReasoningChars + growth : state.totalReasoningChars,
   };
 }
 
 /** Difference against the last seen value; a decrease means the provider
- * restarted its counters (new assistant message or session), in which case
- * the whole value belongs to this step. */
-function delta(value: number | null, previous: number): { amount: number; next: number } {
-  if (value === null) return { amount: 0, next: previous };
+ * restarted its counters (new assistant message or session), in which case the
+ * whole value belongs to this step. `restarted` is kept so the diagnostics can
+ * tell a real step apart from a counter that began from nowhere. */
+function delta(
+  value: number | null,
+  previous: number,
+): { amount: number; next: number; restarted: boolean } {
+  if (value === null) return { amount: 0, next: previous, restarted: false };
   return value >= previous
-    ? { amount: value - previous, next: value }
-    : { amount: value, next: value };
+    ? { amount: value - previous, next: value, restarted: false }
+    : { amount: value, next: value, restarted: true };
 }
 
 /** Milliseconds inside [from, to] during which the model produced nothing
@@ -464,6 +581,29 @@ function unionOverlapMs(intervals: readonly UserWaitInterval[], from: number, to
   return total;
 }
 
+/**
+ * Did a baseline arriving with no previous reading swallow work the plugin
+ * had already been watching? The payload's own numbers answer this: output it
+ * could not have decoded since the turn began, or a prompt larger than the
+ * context the same payload reports, is not this turn's work — and everything
+ * the turn produced before this instant is then gone from the totals.
+ */
+function baselineHidesHistory(
+  state: MeterState,
+  at: number,
+  claimedOut: number,
+  claimedPrompt: number,
+  maxTokPerSec: number,
+): boolean {
+  if (claimedOut + claimedPrompt <= 0) return false;
+  // The turn's real clock, not the observed stretch: a small denominator would
+  // call an ordinary first payload a gap on every partly watched turn.
+  const turnMs = state.startedAt === null ? 0 : Math.max(0, at - state.startedAt);
+  if (claimedOut > maxTokPerSec * (turnMs / 1000)) return true;
+  const context = state.ctxUsed ?? state.ctxMax;
+  return context !== null && context > 0 && claimedPrompt > context;
+}
+
 function applyUsage(
   state: MeterState,
   at: number,
@@ -493,10 +633,83 @@ function applyUsage(
     prevUsageCached: cachedDelta.next,
     prevUsageCacheWrite: cacheWriteDelta.next,
   };
-  if (state.phase !== "running") return { ...withCounters };
+  // One payload, one record: stamped onto every path below, including the ones
+  // that only move baselines, so the trace never has a silent event to explain.
+  const seq = state.usageEvents + 1;
+  const restarted =
+    outDelta.restarted || inDelta.restarted || cachedDelta.restarted || cacheWriteDelta.restarted;
+  const accounted = (
+    next: MeterState,
+    outcome: UsageEvent["outcome"],
+    windowMs: number,
+    extra: { rejectReason?: "too-fast" | "too-short"; promptClamped?: boolean } = {},
+  ): MeterState => ({
+    ...next,
+    usageEvents: seq,
+    lastUsageEvent: {
+      seq,
+      at,
+      phase: state.phase,
+      out,
+      in: inp,
+      cached,
+      cacheWrite,
+      ctxUsed: counters.ctxUsed,
+      ctxMax: counters.ctxMax,
+      baseOut: state.prevUsageOut,
+      baseIn: state.prevUsageIn,
+      baseCached: state.prevUsageCached,
+      baseCacheWrite: state.prevUsageCacheWrite,
+      dOut: outDelta.amount,
+      dIn: inDelta.amount,
+      dCached: cachedDelta.amount,
+      dCacheWrite: cacheWriteDelta.amount,
+      restarted,
+      outcome,
+      rejectReason: extra.rejectReason ?? null,
+      promptClamped: extra.promptClamped ?? false,
+      windowMs,
+      messages: state.stepMessages.length,
+      chars: state.liveChars,
+      reasoningChars: state.liveReasoningChars,
+      thinking: next.thinkingExcluded,
+    },
+  });
+  const threshold = maxTokPerSec ?? DEFAULT_MAX_TOK_PER_SEC;
+  if (!state.usageSeen) {
+    // The first payload since attach. Every difference below would be taken
+    // against nothing, which returns whatever the session had accumulated
+    // before the plugin started watching — 87 550 output tokens in one measured
+    // step, 31M cache reads against a 164k context. Read it as a baseline and
+    // nothing else: the next payload's difference is real work, because
+    // provider counters are cumulative and only move forward.
+    //
+    // Whether the turn also lost work before this instant is a separate
+    // question, and answering it wrong is expensive: on a model that had never
+    // reported usage before the plugin attached, this payload holds everything
+    // the turn has produced so far, and calling that a gap would drop the
+    // whole-turn rate from every healthy turn. So the gap is only claimed when
+    // the payload's own numbers cannot describe the stretch that was watched.
+    const claimedPrompt = inDelta.amount + cachedDelta.amount + cacheWriteDelta.amount;
+    const hidHistory =
+      state.phase === "running" &&
+      baselineHidesHistory(state, at, outDelta.amount, claimedPrompt, threshold);
+    return accounted(
+      {
+        ...withCounters,
+        usageSeen: true,
+        seededFrom: state.seededFrom ?? (hidHistory ? at : state.seededFrom),
+        calibInput: null,
+        stepRejected: null,
+      },
+      "seeded",
+      0,
+    );
+  }
+  if (state.phase !== "running") return accounted(withCounters, "absorbed", 0);
   if (outDelta.amount <= 0) {
     // No new answer tokens: refresh counters without opening a step.
-    return { ...withCounters, calibInput: null, stepRejected: null };
+    return accounted({ ...withCounters, calibInput: null, stepRejected: null }, "absorbed", 0);
   }
   const stepStart = state.stepFirstTextAt ?? state.prevStepEndAt ?? state.startedAt ?? at;
   const stepDecodeMs = Math.max(0, at - stepStart - waitOverlap(state, stepStart, at));
@@ -516,18 +729,30 @@ function applyUsage(
   // (a trailing delta of 2-3 tokens landing right behind its own step) has no
   // rate resolution at all, and prints hundreds of tok/s. Both kinds of token
   // stay in the turn totals, they just do not buy a window.
-  const threshold = maxTokPerSec ?? DEFAULT_MAX_TOK_PER_SEC;
   const impliedRate =
     stepDecodeMs > 0 ? outDelta.amount / (stepDecodeMs / 1000) : Number.POSITIVE_INFINITY;
-  if (stepDecodeMs < MIN_MEASURABLE_WINDOW_MS || impliedRate > threshold) {
-    return {
-      ...withCounters,
-      calibInput: null,
-      // Real tokens with no trustworthy window of their own: keep them in
-      // the turn totals instead of letting them vanish from every rate.
-      unattributedTokens: state.unattributedTokens + outDelta.amount,
-      stepRejected: { tokens: outDelta.amount, windowMs: stepDecodeMs },
-    };
+  const tooShort = stepDecodeMs < MIN_MEASURABLE_WINDOW_MS;
+  if (tooShort || impliedRate > threshold) {
+    // Two different refusals. A window too short to resolve a rate still holds
+    // this turn's work, so its tokens stay in the totals. A delta implying more
+    // tokens than the window could physically decode is not this turn's work at
+    // all — the previous (interrupted) message's usage landing late, or history
+    // in a payload nobody seeded — and creditng it is what reads as 632 tok/s.
+    const reason: "too-fast" | "too-short" = tooShort ? "too-short" : "too-fast";
+    return accounted(
+      {
+        ...withCounters,
+        calibInput: null,
+        unattributedTokens:
+          reason === "too-short" ? state.unattributedTokens + outDelta.amount : state.unattributedTokens,
+        implausibleTokens:
+          reason === "too-fast" ? state.implausibleTokens + outDelta.amount : state.implausibleTokens,
+        stepRejected: { tokens: outDelta.amount, windowMs: stepDecodeMs, reason },
+      },
+      "rejected",
+      stepDecodeMs,
+      { rejectReason: reason },
+    );
   }
   const prefillMs =
     state.steps.length === 0 && state.firstTextAt !== null && state.startedAt !== null
@@ -540,16 +765,27 @@ function applyUsage(
     state.liveReasoningChars > 0 &&
     state.stepFirstVisibleAt !== null &&
     (state.stepFirstReasoningAt === null || state.stepFirstReasoningAt > state.stepFirstVisibleAt);
+  // One call's prompt cannot exceed the context the payload itself reports.
+  // A bigger difference is the session's history or the same counters summed
+  // twice; either way it is not new prompt, and letting it through turns the
+  // cache hit rate and the prefill row into arithmetic about something else.
+  const prompt = clampPrompt(
+    inDelta.amount,
+    cachedDelta.amount,
+    cacheWriteDelta.amount,
+    counters.ctxUsed ?? counters.ctxMax,
+  );
   const step: StepRecord = {
     outTokens: outDelta.amount,
     decodeMs: stepDecodeMs,
     waitMs: stepWaitMs,
-    inputTokens: inDelta.amount,
-    cachedTokens: cachedDelta.amount,
+    inputTokens: prompt.input,
+    cachedTokens: prompt.cached,
     thinkingChars: state.liveReasoningChars,
     thinkingLateChars: reasoningLate ? state.liveReasoningChars : 0,
-    cacheWriteTokens: cacheWriteDelta.amount,
+    cacheWriteTokens: prompt.cacheWrite,
     prefillMs,
+    messages: state.stepMessages.length,
   };
   // More streamed reasoning characters than this step's output tokens could
   // possibly contain: the provider subtracts thinking from `output`.
@@ -568,25 +804,56 @@ function applyUsage(
     state.liveReasoningChars <= outDelta.amount * INCLUSION_EVIDENCE_RATIO;
   const inclusionStreak = inclusionEvidence ? state.inclusionStreak + 1 : 0;
   const revoked = inclusionStreak >= INCLUSION_EVIDENCE_STEPS;
-  return {
-    ...withCounters,
-    steps: [...state.steps, step],
-    stepFirstTextAt: null,
-    stepFirstVisibleAt: null,
-    stepFirstReasoningAt: null,
-    prevStepEndAt: at,
-    liveChars: 0,
-    liveReasoningChars: 0,
-    sawUsage: true,
-    thinkingExcluded: revoked ? false : state.thinkingExcluded || thinkingEvidence,
-    inclusionStreak: revoked ? 0 : inclusionStreak,
-    stepRejected: null,
-    // Calibration pairs visible characters with visible tokens: reasoning
-    // text must not enter it, or the ratio saturates against excluded output.
-    calibInput: {
-      chars: state.liveChars - state.liveReasoningChars,
-      tokens: outDelta.amount,
+  return accounted(
+    {
+      ...withCounters,
+      steps: [...state.steps, step],
+      stepFirstTextAt: null,
+      stepFirstVisibleAt: null,
+      stepFirstReasoningAt: null,
+      stepMessages: [],
+      prevStepEndAt: at,
+      liveChars: 0,
+      liveReasoningChars: 0,
+      sawUsage: true,
+      thinkingExcluded: revoked ? false : state.thinkingExcluded || thinkingEvidence,
+      // Either verdict is knowledge: from here the turn's thinking is either
+      // credited or knowingly left out of `output`, never silently missing.
+      thinkingVerdictKnown: state.thinkingVerdictKnown || thinkingEvidence || revoked,
+      inclusionStreak: revoked ? 0 : inclusionStreak,
+      stepRejected: null,
+      // Calibration pairs visible characters with visible tokens: reasoning
+      // text must not enter it, or the ratio saturates against excluded output.
+      calibInput: {
+        chars: state.liveChars - state.liveReasoningChars,
+        tokens: outDelta.amount,
+      },
     },
+    "step",
+    stepDecodeMs,
+    { promptClamped: prompt.clamped },
+  );
+}
+
+/** Cut a claimed prompt down to one context window. New input is kept first (it
+ * is the part the plugin can actually account for), then cache writes, then
+ * cache reads into whatever budget is left; the sum can never exceed the
+ * context the same payload reported. */
+function clampPrompt(
+  input: number,
+  cached: number,
+  cacheWrite: number,
+  context: number | null,
+): { input: number; cached: number; cacheWrite: number; clamped: boolean } {
+  if (context === null || context <= 0) return { input, cached, cacheWrite, clamped: false };
+  const fresh = Math.min(Math.max(0, input), context);
+  const written = Math.min(Math.max(0, cacheWrite), context - fresh);
+  const read = Math.min(Math.max(0, cached), context - fresh - written);
+  return {
+    input: fresh,
+    cached: read,
+    cacheWrite: written,
+    clamped: fresh !== input || written !== cacheWrite || read !== cached,
   };
 }
 
@@ -677,6 +944,8 @@ export function reduceMeter(state: MeterState, action: MeterAction): MeterState 
         ctxUsed: state.ctxUsed,
         textLens: state.textLens,
         textTails: state.textTails,
+        usageEvents: state.usageEvents,
+        usageSeen: state.usageSeen,
         prevUsageOut: state.prevUsageOut,
         prevUsageIn: state.prevUsageIn,
         prevUsageCached: state.prevUsageCached,
@@ -687,6 +956,8 @@ export function reduceMeter(state: MeterState, action: MeterAction): MeterState 
         // model switch, so each new turn re-derives it from fresh evidence.
         thinkingExcluded:
           state.thinkingExcludedModel === null ? false : state.thinkingExcluded,
+        thinkingVerdictKnown:
+          state.thinkingExcludedModel === null ? false : state.thinkingVerdictKnown,
         thinkingExcludedModel: state.thinkingExcludedModel,
         inclusionStreak: state.thinkingExcludedModel === null ? 0 : state.inclusionStreak,
       };
@@ -757,11 +1028,14 @@ export function reduceMeter(state: MeterState, action: MeterAction): MeterState 
         ctxMax: state.ctxMax,
         textLens: state.textLens,
         textTails: state.textTails,
+        usageEvents: state.usageEvents,
+        usageSeen: state.usageSeen,
         prevUsageOut: state.prevUsageOut,
         prevUsageIn: state.prevUsageIn,
         prevUsageCached: state.prevUsageCached,
         prevUsageCacheWrite: state.prevUsageCacheWrite,
         thinkingExcluded: state.thinkingExcluded,
+        thinkingVerdictKnown: state.thinkingVerdictKnown,
         thinkingExcludedModel: state.thinkingExcludedModel,
         inclusionStreak: state.inclusionStreak,
       };
@@ -773,13 +1047,23 @@ export function reduceMeter(state: MeterState, action: MeterAction): MeterState 
       // A verdict learned before identity was known belongs to it: adopt
       // rather than revoke, the first concrete model is what we observed.
       if (state.thinkingExcluded && state.thinkingExcludedModel === null) {
-        return { ...state, thinkingExcludedModel: model };
+        return { ...state, thinkingExcludedModel: model, thinkingVerdictKnown: true };
       }
       // Another model: the exclusion verdict was its property, not this
-      // model's. Steps of the current turn stay; only the verdict resets.
+      // model's. But a verdict this very model taught the plugin earlier is
+      // still its property — forgetting it cost the first turn after every
+      // reload its whole reasoning estimate (measured 473 reported output
+      // tokens against 67 credited: 14% short, and `≈ live` reading 43% high
+      // because the denominator kept the thinking characters). Steps of the
+      // current turn stay; only the verdict changes.
+      const remembered = action.rememberedExcluded ?? null;
       return {
         ...state,
-        thinkingExcluded: false,
+        thinkingExcluded: remembered === true,
+        // `null` means the host never recorded this model: the verdict is
+        // unknown, and a turn that streams thinking under it is short by that
+        // thinking — which the audit reports rather than printing quietly.
+        thinkingVerdictKnown: remembered !== null,
         thinkingExcludedModel: model,
         inclusionStreak: 0,
       };
@@ -822,6 +1106,10 @@ export interface TurnSummary {
   /** Tokens per second over turn time minus user waits and tool calls. */
   tokPerSecTurn: number | null;
   steps: number;
+  /** Model calls the closed steps covered: distinct message ids per step,
+   * summed. Above `steps` it means at least one usage payload closed a group of
+   * calls, so those steps average several calls instead of measuring one. */
+  calls: number;
   /** Prompt tokens consumed across the turn's calls. */
   inputTokens: number;
   /** Cached prompt tokens across the turn's calls. */
@@ -848,6 +1136,10 @@ export interface TurnSummary {
   thinkingTokens: number;
   /** Tokens from rejected usage bursts, counted in totals without a window. */
   unattributedTokens: number;
+  /** Tokens refused as physically impossible (`too-fast`): another message's
+   * usage landing late, or provider history in a payload nobody seeded. They
+   * are in no total and no rate; the diagnostics show them as evidence. */
+  implausibleTokens: number;
 }
 
 /**
@@ -937,6 +1229,7 @@ export function summarizeTurn(
   const cachedTokens = state.steps.reduce((sum, s) => sum + s.cachedTokens, 0);
   const cacheWriteTokens = state.steps.reduce((sum, s) => sum + s.cacheWriteTokens, 0);
   const waitMs = state.steps.reduce((sum, s) => sum + s.waitMs, 0);
+  const calls = state.steps.reduce((sum, s) => sum + s.messages, 0);
   const hasReal = state.sawUsage && realOut > 0;
   // Without any usage step there is no anchored window; the span of streamed
   // text stands in for it so estimate-only providers still get a decode rate.
@@ -944,11 +1237,20 @@ export function summarizeTurn(
   // (as the tail estimate), so the running window from its first text counts
   // in the decode denominator too: freezing it at the closed steps would
   // divide a growing token count by stale windows and print a burst rate.
+  // The open window stops at the last streamed character plus one text gap:
+  // a step that generates nothing is not decoding, whatever the clock says.
+  // Without that cap an untracked stretch (a permission request whose event
+  // was lost, a tool the host never reported) drains the average toward zero —
+  // measured: 0.28 tok/s after a few minutes away from a prompt.
+  const openEnd =
+    state.lastTextAt !== null ? Math.min(now, state.lastTextAt + MAX_TEXT_GAP_MS) : now;
   const openWindowMs =
     state.phase === "running" && state.stepFirstTextAt !== null && state.liveChars > 0
       ? Math.max(
           0,
-          now - state.stepFirstTextAt - waitOverlap(state, state.stepFirstTextAt, now),
+          openEnd -
+            state.stepFirstTextAt -
+            waitOverlap(state, state.stepFirstTextAt, openEnd),
         )
       : 0;
   const decodeMs =
@@ -1081,6 +1383,7 @@ export function summarizeTurn(
     tokPerSecDecode,
     tokPerSecTurn,
     steps: state.steps.length,
+    calls,
     inputTokens,
     cachedTokens,
     cacheWriteTokens,
@@ -1090,6 +1393,7 @@ export function summarizeTurn(
     firstStepCachedTokens: state.steps.length > 0 && state.steps[0].cachedTokens > 0 ? state.steps[0].cachedTokens : null,
     thinkingTokens,
     unattributedTokens: state.unattributedTokens,
+    implausibleTokens: state.implausibleTokens,
   };
 }
 

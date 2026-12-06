@@ -61,6 +61,8 @@ interface OpenCalls {
   subCalls: Set<string>;
   /** Running tool calls (shell, edit, fetch, …): the model waits for a result. */
   toolCalls: Set<string>;
+  /** Open permission/question requests: the model waits for the user. */
+  onWaitChange(): void;
   onSubChange(): void;
   onToolChange(): void;
 }
@@ -72,6 +74,10 @@ export default function contribute(client: PluginClientContext) {
   const attached = new Map<string, Attachment>();
   const calibration = new Map<string, number>();
   const pendingCalibration = new Map<string, number>();
+  // What each model was observed to do with thinking tokens, read at startup
+  // and written the moment it is learned: a verdict that dies with the reload
+  // makes the first turn of every session measure that model as if unknown.
+  const thinkingVerdicts = new Map<string, boolean>();
   // Subagent topology, fed by the agent-list subscription: the latest
   // snapshot per agent, which agent is whose child, which provider session
   // id belongs to which agent, and each attachment's team-change callback.
@@ -206,8 +212,15 @@ export default function contribute(client: PluginClientContext) {
             void mutateDoc(meterState, (doc) => {
               const next = { ...doc.calibration };
               for (const model of saturated) delete next[model];
-              return { calibration: next };
+              return { ...doc, calibration: next };
             });
+          }
+          for (const [model, excluded] of Object.entries(parsed.data.thinkingExcluded)) {
+            // Only `true` is stored: a model that reports thinking inside
+            // `output` is what the meter assumes until it learns otherwise, so
+            // recording the negative buys nothing and could freeze a verdict
+            // that was revoked by inflated output deltas.
+            if (excluded) thinkingVerdicts.set(model, true);
           }
         }
       }
@@ -247,8 +260,21 @@ export default function contribute(client: PluginClientContext) {
     const batch = Object.fromEntries(pendingCalibration);
     pendingCalibration.clear();
     void mutateDoc(meterState, (doc) => ({
+      ...doc,
       calibration: { ...doc.calibration, ...batch },
     })).then(refreshPrefs);
+  };
+
+  /** Persist a thinking-exclusion verdict. Not debounced: a model teaches it
+   * once or twice, and a lost write only costs the next reload one more turn
+   * of learning. */
+  const onThinkingExcluded = (model: string, excluded: boolean): void => {
+    if (thinkingVerdicts.get(model) === excluded) return;
+    thinkingVerdicts.set(model, excluded);
+    void mutateDoc(meterState, (doc) => ({
+      ...doc,
+      thinkingExcluded: { ...doc.thinkingExcluded, [model]: excluded },
+    }));
   };
 
   const onCalibration = (model: string, charsPerToken: number): void => {
@@ -306,6 +332,7 @@ export default function contribute(client: PluginClientContext) {
           at: start.at,
           turnId: event.turnId || null,
         });
+        calls.onWaitChange();
         calls.onSubChange();
         calls.onToolChange();
         break;
@@ -323,6 +350,7 @@ export default function contribute(client: PluginClientContext) {
           usage: event.usage ? mapUsage(event.usage) : undefined,
           maxTokPerSec: prefs.maxPlausibleTokPerSec,
         });
+        calls.onWaitChange();
         calls.onSubChange();
         calls.onToolChange();
         void refreshPrefs();
@@ -339,6 +367,7 @@ export default function contribute(client: PluginClientContext) {
           turnId: event.turnId || null,
           note: event.error,
         });
+        calls.onWaitChange();
         calls.onSubChange();
         calls.onToolChange();
         break;
@@ -354,23 +383,34 @@ export default function contribute(client: PluginClientContext) {
           turnId: event.turnId || null,
           note: event.reason,
         });
+        calls.onWaitChange();
         calls.onSubChange();
         calls.onToolChange();
         break;
       case "permission_requested":
       case "permission_resolved": {
         // Any request (question, tool approval, plan) means the model is
-        // asleep until the user answers; pause the meter for the whole set
-        // of open requests, not per request.
+        // asleep until the user answers; one interval covers the whole set of
+        // open requests, not one per request. The set decides and `syncWaits`
+        // derives the interval from it, so a park that some snapshot closed
+        // while a request was still open comes back on the next event instead
+        // of being lost for the rest of the session.
         if (event.type === "permission_requested") {
           const requestId = event.request?.id;
           if (!requestId) break;
-          const wasIdle = waits.size === 0;
           waits.add(requestId);
-          if (wasIdle) store.dispatch({ t: "user_wait_started", at });
-        } else if (waits.delete(event.requestId) && waits.size === 0) {
-          store.dispatch({ t: "user_wait_ended", at });
+          console.log(
+            `turn-speed: request [${agentId.slice(0, 8)}] ${event.request?.kind ?? "?"}` +
+              ` open ${waits.size}`,
+          );
+        } else if (waits.delete(event.requestId)) {
+          console.log(
+            `turn-speed: request [${agentId.slice(0, 8)}] resolved, open ${waits.size}`,
+          );
+        } else {
+          break;
         }
+        calls.onWaitChange();
         break;
       }
       case "timeline": {
@@ -455,6 +495,7 @@ export default function contribute(client: PluginClientContext) {
         calls.subCalls.clear();
         calls.toolCalls.clear();
         store.dispatch({ t: "reset" });
+        calls.onWaitChange();
         calls.onSubChange();
         calls.onToolChange();
         // Provider counters kept moving while we were blind: re-read them so
@@ -479,7 +520,10 @@ export default function contribute(client: PluginClientContext) {
       charsPerToken: (model) => effectiveCpt(model),
       learnedCharsPerToken: (model) => calibration.get(model),
       onCalibration,
+      rememberedThinkingExcluded: (model) => thinkingVerdicts.get(model) ?? null,
+      onThinkingExcluded,
       cacheCounting: () => prefs.cacheCounting,
+      diagnostics: () => prefs.diagnostics,
       now: () => Date.now(),
     });
     store.setIdentity(agent.provider, agent.model ?? null);
@@ -505,8 +549,9 @@ export default function contribute(client: PluginClientContext) {
     // triggered the attach, then from the handle when it is populated.
     observeUsage(agent.lastUsage ?? null);
     observeUsage(handle.lastUsage);
-    // Open permission/question requests, tracked so stream events do not
-    // dispatch the same transition twice.
+    // Open permission/question requests: the set `syncWaits` derives the user
+    // wait from. Live request/resolve events add and remove ids, an agent
+    // snapshot replaces the whole set.
     const pendingWaits = new Set<string>();
     // Live events are only delivered after the timeline subscription is
     // established, and the daemon keeps no replay: anything that happens
@@ -561,9 +606,28 @@ export default function contribute(client: PluginClientContext) {
       console.log(`turn-speed: tool ${should ? "running" : "idle"} [${agent.id.slice(0, 8)}]`);
       store.dispatch({ t: should ? "tool_started" : "tool_ended", at: Date.now() });
     };
+    // Waiting for the user: while any permission or question request is open
+    // the model generates nothing. The interval is derived from the open set
+    // and from the meter's own state — never from the event that happened to
+    // change them — so the two channels can only converge: a park missed
+    // because the request landed before the subscription (the daemon sends no
+    // agent update while it waits, so there is no second event) comes back with
+    // the next snapshot, and a park a snapshot closed too early returns with
+    // the next event for a still-open request. True when it changed the park.
+    const syncWaits = (): boolean => {
+      const should = pendingWaits.size > 0 && store.state.phase === "running";
+      if (should === (store.state.pausedAt !== null)) return false;
+      console.log(
+        `turn-speed: wait ${should ? "on" : "off"} [${agent.id.slice(0, 8)}]` +
+          ` ${pendingWaits.size} open phase ${store.state.phase}`,
+      );
+      store.dispatch({ t: should ? "user_wait_started" : "user_wait_ended", at: Date.now() });
+      return true;
+    };
     const calls: OpenCalls = {
       subCalls,
       toolCalls,
+      onWaitChange: syncWaits,
       onSubChange: syncDelegated,
       onToolChange: syncToolWaits,
     };
@@ -573,9 +637,12 @@ export default function contribute(client: PluginClientContext) {
     // outcome.
     function reconcile(snapshot: AgentSnapshot): void {
       const result = reconcileSnapshot(store.state, snapshot, Date.now(), { seed: listening });
+      const hadWaits = pendingWaits.size;
+      let waitsFromSnapshot: number | null = null;
       if (result.pendingWaits) {
         pendingWaits.clear();
         for (const requestId of result.pendingWaits) pendingWaits.add(requestId);
+        waitsFromSnapshot = pendingWaits.size;
       }
       for (const action of result.actions) {
         store.dispatch(action);
@@ -596,6 +663,20 @@ export default function contribute(client: PluginClientContext) {
       // one. A call that started before the subscription stays unparked: items
       // carry no start timestamp to reconstruct it from.
       syncToolWaits();
+      // Same for a request that was already open when this plugin started
+      // watching: the snapshot's `pendingPermissions` is the only trace it
+      // leaves, and this is the only place that sees it.
+      syncWaits();
+      // One line for the whole recovery, because the daemon sends no further
+      // update while the request is open: whatever this says is all the meter
+      // will know about the wait until the user answers.
+      if (waitsFromSnapshot !== null && waitsFromSnapshot !== hadWaits) {
+        console.log(
+          `turn-speed: snapshot [${agent.id.slice(0, 8)}] requests` +
+            ` ${hadWaits} -> ${waitsFromSnapshot} status ${snapshot.status}` +
+            ` phase ${store.state.phase} paused ${store.state.pausedAt !== null}`,
+        );
+      }
     }
     // A ref() handle starts empty: without a real snapshot, the first usage
     // event after a reload would count the session-cumulative counters as

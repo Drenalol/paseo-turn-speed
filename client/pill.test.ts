@@ -39,6 +39,7 @@ function makeHarness(opts: {
     charsPerToken: () => 4,
     learnedCharsPerToken: () => undefined,
     onCalibration: () => undefined,
+    onThinkingExcluded: () => undefined,
     cacheCounting: () => "auto",
     now: () => clock,
   });
@@ -215,6 +216,10 @@ test("refresh repaints when preferences change the pill and skips no-op preferen
   h.store.dispatch({ t: "turn_started", at: h.clock, turnId: "t1" });
   h.advanceClock(1000);
   h.store.dispatch({ t: "text", at: h.clock, key: "m1", text: "a".repeat(400) });
+  h.advanceClock(1000);
+  // The counters as they already stand: without this reading the payload below
+  // would only be a baseline, and the turn would report no tokens at all.
+  h.store.dispatch({ t: "usage", at: h.clock, usage: { input: 0, output: 0 } });
   h.advanceClock(1000);
   h.store.dispatch({
     t: "usage",

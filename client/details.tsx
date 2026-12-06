@@ -6,6 +6,13 @@ import { useSettings } from "@getpaseo/plugin/client";
 import { approx, fmtDuration, fmtPercent, fmtRate, fmtTokPerSec, fmtTokens } from "./format";
 import type { AgentSpeedStore } from "./store";
 import { EMPTY_TEAM, type TeamView } from "./team";
+import {
+  auditTurn,
+  encodeTrace,
+  exportTrace as buildTraceExport,
+  formatTrace,
+  MAX_TRACE,
+} from "./trace";
 import { preferences, type Preferences } from "../shared/preferences";
 
 type Styles = ReturnType<typeof buildStyles>;
@@ -25,6 +32,13 @@ function buildStyles(theme: PluginButtonContentProps["theme"], compact: boolean)
     label: { color: theme.colors.foregroundMuted, fontSize: 12 },
     value: { color: theme.colors.foreground, fontSize: 12, fontVariant: ["tabular-nums" as const] },
     hint: { color: theme.colors.statusWarning, fontSize: 11, marginTop: 2 },
+    trace: {
+      color: theme.colors.foregroundMuted,
+      fontSize: 10,
+      lineHeight: 13,
+      fontVariant: ["tabular-nums" as const],
+    },
+    traceHead: { color: theme.colors.foreground, fontSize: 11, fontWeight: "600" as const },
     basis: { flexDirection: "row" as const, justifyContent: "space-between" as const, alignItems: "center" as const, gap: 8 },
     chips: { flexDirection: "row" as const, gap: 4 },
     chip: {
@@ -119,6 +133,29 @@ export function makeSpeedDetails(
             ? `${fmtRate(prefillRate)} tok/s \u00b7 ${fmtDuration(summary.prefillMs)}`
             : fmtDuration(summary.prefillMs);
     const noUsage = !state.sawUsage && state.phase !== "idle";
+    // Diagnostics reads the meter's inputs, never its rates: the audit is the
+    // only place where the plugin is allowed to doubt its own numbers.
+    const trace = prefs.diagnostics ? store.usageTrace() : [];
+    const audit = prefs.diagnostics ? auditTurn(state, summary, trace, live) : null;
+    const traceLines = prefs.diagnostics ? formatTrace(trace, 12) : "";
+    const shareTrace = (): void => {
+      console.log(
+        `turn-speed: trace ${encodeTrace(
+          buildTraceExport({
+            agentId: store.agentId,
+            provider: store.provider,
+            model: store.model,
+            charsPerToken: cpt,
+            state,
+            summary,
+            liveTokPerSec: live,
+            trace,
+            auditNotes: audit ? audit.notes : [],
+            exportedAt: now,
+          }),
+        )}`,
+      );
+    };
 
     const model = store.model ?? store.provider ?? "";
     return (
@@ -273,6 +310,59 @@ export function makeSpeedDetails(
               ? "\u2248 estimated from characters: the current model call reports its usage when it finishes."
               : "\u2248 estimated from characters: no usage events from the provider. For exact tokens enable options.includeUsage: true for this model."}
           </Text>
+        ) : null}
+        {audit ? (
+          <View style={{ gap: 3 }}>
+            <Row
+              styles={styles}
+              label="usage payloads"
+              value={`${audit.events} · ${audit.stepEvents} windows${
+                audit.seededEvents ? ` · ${audit.seededEvents} baseline` : ""
+              }${audit.restartedEvents ? ` · ${audit.restartedEvents} reset` : ""}`}
+            />
+            <Row
+              styles={styles}
+              label="calls behind steps"
+              value={`${audit.calls}${audit.callsOpen ? ` (+${audit.callsOpen} open)` : ""}${
+                audit.aggregatedSteps ? ` · ${audit.aggregatedSteps} grouped` : ""
+              }`}
+            />
+            {audit.maxStepPrompt > 0 ? (
+              <Row
+                styles={styles}
+                label="largest step prompt"
+                value={`${fmtTokens(audit.maxStepPrompt, prefs.tokenFormat)}${
+                  audit.impossiblePrompt > 0 ? " · over context" : ""
+                }${audit.clampedPromptEvents > 0 ? " · claim clamped" : ""}`}
+              />
+            ) : null}
+            {summary.unattributedTokens + summary.implausibleTokens > 0 ? (
+              <Row
+                styles={styles}
+                label="tokens without a window"
+                value={`${fmtTokens(summary.unattributedTokens, prefs.tokenFormat)} unmeasured${
+                  summary.implausibleTokens > 0
+                    ? ` · ${fmtTokens(summary.implausibleTokens, prefs.tokenFormat)} refused`
+                    : ""
+                }`}
+              />
+            ) : null}
+            {traceLines ? (
+              <Text style={styles.trace} selectable numberOfLines={10} ellipsizeMode="tail">
+                {traceLines}
+              </Text>
+            ) : null}
+            <Pressable onPress={shareTrace}>
+              <Text style={styles.traceHead}>
+                {`\u21b3 export trace (${trace.length} payloads) to the console`}
+              </Text>
+            </Pressable>
+            {audit.notes.map((note) => (
+              <Text key={note} style={styles.hint}>
+                {`\u26a0 ${note}`}
+              </Text>
+            ))}
+          </View>
         ) : null}
       </View>
     );
