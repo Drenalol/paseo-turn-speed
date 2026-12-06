@@ -78,6 +78,7 @@ function parseArgs(argv) {
     minutes: 30,
     calls: 0,
     trace: null,
+    promptCap: null,
     replay: false,
     json: false,
     selftest: false,
@@ -92,6 +93,7 @@ function parseArgs(argv) {
     else if (key === "--calls") args.calls = Number(next());
     else if (key === "--trace") args.trace = next();
     else if (key === "--replay") args.replay = true;
+    else if (key === "--prompt-cap") args.promptCap = Number(next());
     else if (key === "--json") args.json = true;
     else if (key === "--selftest") args.selftest = true;
     // The default already is the most recently active session of the database.
@@ -270,12 +272,31 @@ function measure(calls) {
     streamedMs: 0,
     reasoningChars: 0,
     visibleChars: 0,
+    // Longest idle gap between two consecutive calls: replay folds every call
+    // of the window into one turn, and an hour of nobody talking to the agent
+    // then sits inside that turn's decode and prompt windows.
+    maxGapMs: 0,
+    prefillMs: 0,
+    prefillTokens: 0,
+    prefillSamples: 0,
+    prefillSlowest: null,
+    prefillFastest: null,
+    cacheLoadMs: 0,
+    cacheLoadTokens: 0,
+    cacheLoadSamples: 0,
     first: null,
     last: null,
   };
+  let prevCompleted = null;
   const perCall = calls.map((call) => {
     const generated = call.output + call.reasoning;
     const spanMs = Math.max(0, call.completed - call.created);
+    // The provider's own answer to the question the beta plugin estimates: when
+    // the first token of this call arrived, and how many tokens it had to
+    // compute to get there. Cache reads stay out of the numerator on purpose:
+    // a restored prompt was not read, it was restored.
+    const ttftMs = call.firstToken > call.created ? call.firstToken - call.created : 0;
+    const computed = call.input + call.cacheWrite;
     total.calls += 1;
     total.generated += generated;
     total.output += call.output;
@@ -288,6 +309,25 @@ function measure(calls) {
     total.streamedMs += call.streamedMs;
     total.reasoningChars += call.reasoningChars;
     total.visibleChars += call.visibleChars;
+    if (prevCompleted !== null) {
+      total.maxGapMs = Math.max(total.maxGapMs, Math.max(0, call.created - prevCompleted));
+    }
+    prevCompleted = call.completed;
+    if (ttftMs > 0 && computed > 0) {
+      const rate = computed / (ttftMs / 1000);
+      total.prefillMs += ttftMs;
+      total.prefillTokens += computed;
+      total.prefillSamples += 1;
+      total.prefillSlowest =
+        total.prefillSlowest === null ? rate : Math.min(total.prefillSlowest, rate);
+      total.prefillFastest =
+        total.prefillFastest === null ? rate : Math.max(total.prefillFastest, rate);
+      if (call.cacheRead >= computed) {
+        total.cacheLoadMs += ttftMs;
+        total.cacheLoadTokens += call.cacheRead;
+        total.cacheLoadSamples += 1;
+      }
+    }
     total.first = total.first === null ? call.created : Math.min(total.first, call.created);
     total.last = total.last === null ? call.completed : Math.max(total.last, call.completed);
     return {
@@ -297,6 +337,11 @@ function measure(calls) {
       reasoning: call.reasoning,
       prompt: call.input + call.cacheRead + call.cacheWrite,
       spanMs,
+      ttftMs,
+      computed,
+      cacheRead: call.cacheRead,
+      prefillTokPerSec: perSecond(computed, ttftMs),
+      cacheLoadTokPerSec: perSecond(call.cacheRead, ttftMs),
       streamedMs: call.streamedMs,
       ceiling: perSecond(generated, call.streamedMs),
       overSpan: perSecond(generated, spanMs),
@@ -307,6 +352,13 @@ function measure(calls) {
       reasoningCharsPerSec: perSecond(call.reasoningChars, call.streamedMs),
     };
   });
+  total.prefillTokPerSec = perSecond(total.prefillTokens, total.prefillMs);
+  total.cacheLoadTokPerSec = perSecond(total.cacheLoadTokens, total.cacheLoadMs);
+  // The plugin's TTFT and its first prompt rate both describe its first call, so
+  // first-to-first is the comparison that means the same call on both sides; the
+  // pooled rate can only be read against the pooled measurement.
+  total.firstTtftMs = perCall.length > 0 ? perCall[0].ttftMs : 0;
+  total.firstPrefillTokPerSec = perCall.length > 0 ? perCall[0].prefillTokPerSec : null;
   total.tokPerSecCeiling = perSecond(total.generated, total.streamedMs);
   total.tokPerSecOverSpan = perSecond(total.generated, total.spanMs);
   total.outOnlyCeiling = perSecond(total.output, total.streamedMs);
@@ -331,7 +383,7 @@ const ratio = (claimed, real) =>
     ? Number(claimed) / real
     : null;
 
-function compare(summary, truth) {
+function compare(summary, truth, plugin = null) {
   const rows = [
     ["generated tokens", summary.estTokens, truth.generated, "what the turn produced"],
     ["reported output", summary.outTokens ?? 0, truth.output, "the provider's own output counter"],
@@ -349,6 +401,36 @@ function compare(summary, truth) {
     factor: ratio(claimed, real),
     note,
   }));
+  if (plugin !== null) {
+    // The beta's own numbers: the plugin's TTFT against the row the provider
+    // wrote for the same call, and the prompt rate both sides divide the same
+    // way. A claimed rate of `null` is a refusal, and prints as one.
+    rows.push({
+      label: "prefill / TTFT ms",
+      claimed: plugin.prefillMs ?? "—",
+      real: truth.firstTtftMs,
+      factor: ratio(plugin.prefillMs, truth.firstTtftMs),
+      note: "turn start → first token: plugin clock vs the provider's row",
+    });
+    rows.push({
+      label: "prompt tok/s (β) 1st",
+      // A refusal prints as a dash rather than as a measurement of zero.
+      claimed: plugin.tokPerSec ?? "—",
+      real: truth.firstPrefillTokPerSec ?? 0,
+      factor: ratio(plugin.tokPerSec, truth.firstPrefillTokPerSec),
+      note: `one call both sides · β window verdict: ${plugin.verdict}`,
+    });
+    rows.push({
+      label: "prompt tok/s (β) pooled",
+      claimed: plugin.pooled ?? "—",
+      real: truth.prefillTokPerSec ?? 0,
+      factor: ratio(plugin.pooled, truth.prefillTokPerSec),
+      note:
+        `over ${plugin.samples} later window${plugin.samples === 1 ? "" : "s"} · below the` +
+        " measured rate by design: these windows are whole gaps between calls and hold every" +
+        " tool run in them, which is what the popover labels queue included",
+    });
+  }
   const rates = {
     claimedDecode: summary.tokPerSecDecode,
     claimedTurn: summary.tokPerSecTurn,
@@ -422,12 +504,44 @@ function compare(summary, truth) {
       )}: the turn stayed open across stretches nothing generated, so a whole-turn rate divides by time the model did not own`,
     );
   }
-  const payloadRatio = ratio(summary.steps, truth.calls);  if (payloadRatio !== null && payloadRatio < 0.9) {
+  const ttftFactor = plugin === null ? null : ratio(plugin.prefillMs, truth.firstTtftMs);
+  if (ttftFactor !== null && ttftFactor > 1.25) {
+    flags.push(
+      `the plugin's TTFT is ${fmtX(ttftFactor)} of the provider's own (${fmtMs(plugin.prefillMs)} against ${fmtMs(
+        truth.firstTtftMs,
+      )}): the extra is delivery and queueing this plugin cannot see, so its prompt rate is a floor under the ${fmtRate(
+        truth.firstPrefillTokPerSec,
+      )} tok/s the provider measured for that same first call`,
+    );
+  }
+  if (ttftFactor !== null && ttftFactor < 0.8) {
+    flags.push(
+      `the plugin measured a shorter TTFT (${fmtMs(plugin.prefillMs)}) than the provider recorded (${fmtMs(
+        truth.firstTtftMs,
+      )}): the turn was anchored after the request started, so its prompt rate is too high by ${fmtX(1 / ttftFactor)}`,
+    );
+  }
+  // First call against first call: the pooled rate is below the measured one for
+  // a structural reason (tool runs inside its windows), so flagging that would be
+  // flagging the label rather than a mistake.
+  const promptFactor =
+    plugin === null ? null : ratio(plugin.tokPerSec, truth.firstPrefillTokPerSec);
+  if (promptFactor !== null && promptFactor > 1.25) {
+    flags.push(
+      `the β prompt rate claims ${fmtX(promptFactor)} of what the provider's rows measure (${fmtRate(
+        plugin.tokPerSec,
+      )} vs ${fmtRate(
+        truth.firstPrefillTokPerSec,
+      )} tok/s for that same first call): the numerator held tokens this window never computed — a counter shape read the wrong way, or one payload closing several calls`,
+    );
+  }
+  const payloadRatio = ratio(summary.steps, truth.calls);
+  if (payloadRatio !== null && payloadRatio < 0.9) {
     flags.push(
       `${truth.calls} model calls produced ${summary.steps} usage payloads: a window covers a group of calls, so its rate is a group average at best`,
     );
   }
-  return { rows, rates, flags };
+  return { rows, rates, flags, plugin };
 }
 
 // ---------------------------------------------------------------------------
@@ -489,12 +603,16 @@ function replay(calls, options) {
         // A reasoning block arrives as a stream: one chunk per 250 ms, so the
         // meter sees characters arriving at the pace it would see them live.
         const chunks = Math.max(1, Math.round((part.finished - part.started) / 250));
+        // The first chunk lands on the block's recorded start rather than one
+        // step into it: text arriving 250 ms late would make the meter's TTFT
+        // late by exactly that, and the first prompt window of every replayed
+        // turn would read low for a reason that belongs to this file.
         for (let i = 1; i <= chunks; i += 1) {
           const from = Math.round((part.chars * (i - 1)) / chunks);
           const to = Math.round((part.chars * i) / chunks);
           state = meter.reduceMeter(state, {
             t: "text",
-            at: part.started + ((part.finished - part.started) * i) / chunks,
+            at: part.started + ((part.finished - part.started) * (i - 1)) / chunks,
             key: `reasoning:${call.id}`,
             text: "x".repeat(Math.max(0, to - from)),
             kind: "reasoning",
@@ -531,7 +649,35 @@ function replay(calls, options) {
       kind: "completed",
       turnId: "replay",
     });
-    results[variant.name] = meter.summarizeTurn(state, options.charsPerToken ?? 3.6, endedAt);
+    const summary = meter.summarizeTurn(state, options.charsPerToken ?? 3.6, endedAt);
+    // The beta prompt rate, from the same steps the plugin would show. Note what
+    // replay can and cannot test: text is synthesized at the reasoning block's
+    // recorded start, which is the provider's own first token, so the first
+    // window's duration agrees with the database by construction. What replay
+    // does test is the part that was arithmetic and not clock reading — the
+    // numerator, the counter shape, and which windows refuse a rate — under all
+    // four payload shapes. The delivery lag on top of a real TTFT only a trace
+    // exported from the plugin itself can show, which is what `--trace` is for.
+    const prompt = meter.prefillReport(
+      state.steps,
+      summary.prefillMs,
+      "auto",
+      options.promptCap ?? 200000,
+    );
+    const firstRate = prompt.first?.tokPerSec ?? null;
+    results[variant.name] = {
+      ...summary,
+      prefillTokPerSec: summary.prefillMs === null ? null : firstRate,
+      // Verdict plus its number when there is one: the shortest honest summary
+      // of what the popover would have printed for this payload shape.
+      promptVerdict:
+        summary.prefillMs === null
+          ? "no window"
+          : `${prompt.first?.verdict ?? "no window"}` +
+            (firstRate === null ? "" : ` ${fmtRate(firstRate)}`),
+      pooledPromptTokPerSec: prompt.pooledTokPerSec,
+      promptSamples: prompt.samples,
+    };
   }
   return results;
 }
@@ -614,14 +760,31 @@ function renderReport(session, truth, beforeCalls = 0, history = null, windowNot
     `  measured ratios: ${fmtRate(total.charsPerReasoningToken)} reasoning chars per reasoning token (plugin assumes 3.7)` +
       ` · ${fmtRate(total.charsPerOutputToken)} visible chars per reported output token`,
   );
+  // What the beta plugin estimates, measured instead: the provider wrote when
+  // each call's first token arrived, so prompt throughput needs no guess here.
+  console.log(
+    `  prompt processing: ${fmtRate(total.prefillTokPerSec)} tok/s over ${fmtK(total.prefillTokens)}` +
+      ` computed tok in ${fmtMs(total.prefillMs)}` +
+      ` (${total.prefillSamples} call${total.prefillSamples === 1 ? "" : "s"},` +
+      ` per call ${fmtRate(total.prefillSlowest)}..${fmtRate(total.prefillFastest)} tok/s)`,
+  );
+  console.log(
+    `  cache load: ${fmtRate(total.cacheLoadTokPerSec)} tok/s over ${fmtK(total.cacheLoadTokens)}` +
+      ` cached tok in ${fmtMs(total.cacheLoadMs)} (${total.cacheLoadSamples} call${
+        total.cacheLoadSamples === 1 ? "" : "s"
+      } where the cache carried the prompt — the rows the plugin shows)`,
+  );
   console.log("");
-  console.log("  ceiling  over span   gen tok  streamed  span     c/tok  chars/s    prompt");
+  console.log(
+    "  ceiling  over span   gen tok  streamed  span     c/tok  chars/s    prompt     ttft  prompt/s",
+  );
   for (const call of perCall.slice(-20)) {
     console.log(
       `  ${fmtRate(call.ceiling).padStart(7)}  ${fmtRate(call.overSpan).padStart(9)}` +
         `  ${String(call.generated).padStart(7)}  ${fmtMs(call.streamedMs).padStart(8)}` +
         `  ${fmtMs(call.spanMs).padStart(6)}  ${fmtRate(call.charsPerReasoningToken).padStart(6)}` +
-        `  ${fmtRate(call.reasoningCharsPerSec).padStart(7)}  ${fmtK(call.prompt).padStart(8)}`,
+        `  ${fmtRate(call.reasoningCharsPerSec).padStart(7)}  ${fmtK(call.prompt).padStart(8)}` +
+        `  ${fmtMs(call.ttftMs).padStart(8)}  ${fmtRate(call.prefillTokPerSec).padStart(8)}`,
     );
   }
 }
@@ -649,6 +812,16 @@ function renderComparison(comparison) {
     `         measured band: ${fmtRate(rate.floor)} .. ${fmtRate(rate.ceiling)} tok/s` +
       (rate.decodeVsCeiling === null ? "" : `   (pill is ${fmtX(rate.decodeVsCeiling)} of the ceiling)`),
   );
+  if (comparison.plugin) {
+    console.log(
+      `         β prompt windows: first ${comparison.plugin.verdict}` +
+        (comparison.plugin.pooled === null
+          ? ""
+          : ` · pooled ${fmtRate(comparison.plugin.pooled)} tok/s over ${comparison.plugin.samples} window${
+              comparison.plugin.samples === 1 ? "" : "s"
+            }`),
+    );
+  }
   console.log("");
   if (comparison.flags.length === 0) {
     console.log("  ✓ nothing contradicted the measurement");
@@ -661,7 +834,7 @@ function renderReplay(replayed, truth) {
   console.log("");
   console.log("replayed through the plugin's own meter");
   console.log(
-    "  variant       decode  whole tok/s      est tok   unmeasured    refused   thinking   prompt    steps  vs ceiling",
+    "  variant       decode  whole tok/s      est tok   unmeasured    refused   thinking   prompt  prompt tok/s  steps  vs ceiling",
   );
   const rows = [["measured", null, truth.total]];
   for (const [variant, summary] of Object.entries(replayed)) rows.push([variant, summary, null]);
@@ -675,7 +848,11 @@ function renderReplay(replayed, truth) {
         ).padStart(12)} ${"—".padStart(11)} ${"—".padStart(10)}` +
           ` ${String(fmtK(truth.total.reasoning)).padStart(10)} ${String(
             fmtK(truth.total.prompt),
-          ).padStart(10)} ${String(truth.total.calls).padStart(6)} calls`,
+          ).padStart(10)}` +
+          // The provider's own prompt throughput: the number the plugin's β
+          // estimate is measured against, in the column beside its own.
+          ` ${fmtRate(truth.total.prefillTokPerSec).padStart(12)}` +
+          ` ${String(truth.total.calls).padStart(6)} calls`,
       );
       continue;
     }
@@ -695,9 +872,37 @@ function renderReplay(replayed, truth) {
         ` ${String(fmtK(summary.implausibleTokens)).padStart(10)}` +
         ` ${String(fmtK(summary.thinkingTokens)).padStart(10)}` +
         ` ${String(fmtK(summary.promptTokens)).padStart(10)}` +
+        ` ${fmtRate(summary.pooledPromptTokPerSec).padStart(12)}` +
         ` ${String(summary.steps).padStart(6)}  ${band.padStart(9)}${leak}`,
     );
   }
+  // The first window is the one the popover prints a rate for, so its verdict —
+  // a number or the reason there is none — earns a line of its own.
+  const firsts = Object.entries(replayed)
+    .map(([variant, summary]) => `${variant} ${summary.promptVerdict ?? "—"}`)
+    .join(" · ");
+  console.log(
+    `\n  β first window: ${firsts}` +
+      ` (the provider measured ${fmtRate(truth.total.firstPrefillTokPerSec)} tok/s for that` +
+      " same first call)",
+  );
+  if (truth.total.maxGapMs > 300_000) {
+    console.log(
+      `\n  ⚠ the replayed calls sit ${
+        truth.total.maxGapMs >= 3_600_000
+          ? `${(truth.total.maxGapMs / 3_600_000).toFixed(1)}h`
+          : fmtMs(truth.total.maxGapMs)
+      } apart at their widest: replay` +
+        " folds every call of the window into one turn, so each idle minute lands inside that" +
+        " turn's decode and prompt windows. Read those columns as a floor for the session, not" +
+        " for a turn, or replay a shorter --minutes against the provider.",
+    );
+  }
+  console.log(
+    "  the pooled column is a floor and reads far below the measured rate on purpose: a" +
+      " later call's window is the whole gap since the previous call's usage, replay synthesizes" +
+      " no tool runs, and every tool run of the real session sits inside those windows.",
+  );
   console.log(
     "\n  `unmeasured` is real work whose window had no rate resolution; `refused` is what the" +
       "\n  plausibility guard kept out of every total — provider history in a payload nobody had" +
@@ -806,6 +1011,49 @@ function selftest() {
     truth,
   );
   assert.deepEqual(honest.flags, [], `a rate inside the band raises nothing: ${honest.flags.join("; ")}`);
+  // The beta prompt rows. The fixture's first call: 1000 ms to its first token,
+  // 1000 computed tokens, so 1000 tok/s; both calls together measure 750 tok/s.
+  const promptTruth = { ...truth, firstTtftMs: 1000, firstPrefillTokPerSec: 1000 };
+  assert.equal(truth.firstTtftMs, 1000, "the provider wrote when the first token arrived");
+  assert.equal(truth.prefillTokPerSec, 750, "1500 computed tokens over 2 s of first tokens");
+  assert.equal(truth.cacheLoadTokPerSec, 60_500, "both calls were served from cache");
+  const beta = (over) => ({
+    prefillMs: 1000,
+    tokPerSec: 950,
+    pooled: 240,
+    samples: 2,
+    verdict: "ok",
+    ...over,
+  });
+  const betaSummary = { ...honest, flags: undefined };
+  assert.deepEqual(
+    compare(betaSummary, promptTruth, beta({})).flags.filter((flag) => /β|prompt rate/.test(flag)),
+    [],
+    "a rate within a fifth of the measured one, over a TTFT within a quarter, is the" +
+      " accuracy the β label promises: " +
+      compare(betaSummary, promptTruth, beta({})).flags.join("; "),
+  );
+  assert.equal(
+    compare(betaSummary, promptTruth, beta({ tokPerSec: 2500 })).flags.some((flag) =>
+      flag.includes("the β prompt rate claims"),
+    ),
+    true,
+    "a prompt rate 2.5x the provider's own rows is a numerator read wrong",
+  );
+  assert.equal(
+    compare(betaSummary, promptTruth, beta({ prefillMs: 3000 })).flags.some((flag) =>
+      flag.includes("is a floor under"),
+    ),
+    true,
+    "a TTFT three times the provider's row is delivery and queueing, and the rate is a floor",
+  );
+  assert.equal(
+    compare(betaSummary, promptTruth, beta({ prefillMs: 400 })).flags.some((flag) =>
+      flag.includes("too high"),
+    ),
+    true,
+    "a TTFT shorter than the provider recorded means the turn was anchored after its request",
+  );
   console.log("selftest OK");
 }
 
@@ -819,6 +1067,54 @@ function readTrace(source) {
   const line = lines[lines.length - 1];
   const body = line.slice(line.indexOf(marker) + marker.length).trim();
   return JSON.parse(body.endsWith("}") ? body.slice(0, body.lastIndexOf("}") + 1) : body);
+}
+
+/**
+ * The beta prompt windows, recomputed from the trace's own steps.
+ *
+ * The comparison has to divide what the plugin divided, so this calls the
+ * plugin's real `prefillReport` over the exported steps rather than repeating
+ * its arithmetic here. That needs the compiled meter (`npm test` builds it);
+ * without it the TTFT row is still compared, and the rate row says so.
+ */
+function pluginPromptReport(trace, promptCap) {
+  const steps = trace?.steps;
+  if (!Array.isArray(steps) || steps.length === 0) return null;
+  const prefillMs = trace.summary?.prefillMs ?? null;
+  // A step's payload count is what lets a window be called one model call's.
+  // Traces exported before the beta rows do not carry it, and a window of those
+  // would be refused for a reason that belongs to the export rather than to the
+  // turn, so this names the export instead.
+  if (steps.some((step) => typeof step.payloads !== "number")) {
+    return {
+      prefillMs,
+      tokPerSec: null,
+      pooled: null,
+      samples: 0,
+      verdict: "steps have no payload counts — export the trace from the β build",
+    };
+  }
+  let meter;
+  try {
+    meter = loadMeter();
+  } catch {
+    return {
+      prefillMs,
+      tokPerSec: null,
+      pooled: null,
+      samples: 0,
+      verdict: "meter not built — run `npm test` to compare the β rate",
+    };
+  }
+  const report = meter.prefillReport(steps, prefillMs, "auto", promptCap ?? 200000);
+  return {
+    prefillMs,
+    tokPerSec: report.first?.tokPerSec ?? null,
+    pooled: report.pooledTokPerSec,
+    samples: report.samples,
+    verdict:
+      report.first?.verdict ?? "no first window (the turn was not observed from its start)",
+  };
 }
 
 function main() {
@@ -894,19 +1190,22 @@ function main() {
         );
       }
     }
-    renderComparison(compare(trace.summary, truth.total));
+    renderComparison(
+      compare(trace.summary, truth.total, pluginPromptReport(trace, args.promptCap)),
+    );
     if (args.replay) {
       renderReplay(
         replay(picked, {
           ctxMax: trace.counters?.ctxMax ?? null,
           charsPerToken: trace.charsPerToken,
+          promptCap: args.promptCap,
           history,
         }),
         truth,
       );
     }
   } else if (args.replay) {
-    renderReplay(replay(picked, { history }), truth);
+    renderReplay(replay(picked, { history, promptCap: args.promptCap }), truth);
   }
 }
 

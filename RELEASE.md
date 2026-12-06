@@ -256,8 +256,39 @@ Validation rules the registries enforce (worth keeping either way):
   `prefill / TTFT` row prints no prompt rate anywhere — the rate it used to
   print is what this entry calls back, so removing it for users who never enable
   the beta is the fix, not a regression beside it.
-  Verified at 161 tests: prompt windows are covered both through the reducer
-  (cold, warm, cache-only, unreported, grouped calls, unmatched payload,
-  disproved counter shape) and as refusals, and the row text for every verdict is
-  pinned, including that a refused window keeps the duration and names what it
-  measured instead of a rate.
+  Two of those guards count visible text, because Paseo keys a turn's reasoning
+  blocks by turn rather than by message: two thinking-only calls closed by one
+  payload cannot be told apart from one call, and only the payload count can
+  refuse that window. A payload that is provider history rather than a call — the
+  first since attach, a duplicate, a burst no window could decode — is excluded
+  from that count: an agent attached mid-turn used to have every window of its
+  turn refused as a payload that closed no step, which was a refusal about the
+  plugin's own attach and never about the turn.
+  Verified at 162 tests: prompt windows are covered both through the reducer
+  (cold, warm, cache-only, unreported, grouped calls, a call whose usage arrived
+  too fast to measure, a baseline learned inside the turn, disproved counter
+  shape) and as refusals, and the row text for every verdict is pinned, including
+  that a refused window keeps the duration and names what it measured instead of
+  a rate.
+- The beta measured against the provider's own rows, which is the only way its
+  accuracy is knowable. OpenCode writes `time.firstToken` per call, so prompt
+  throughput needs no estimate there, and
+  `scripts/verify-against-db.mjs` now prints it beside the plugin's number in the
+  same column: over three sessions of this machine (165, 182 and 719 calls) the
+  provider measured 1107, 1378 and 1269 tok/s of computed prompt tokens against
+  48k, 63k and 88k tok/s of cache reads. That 40–70x ratio between the two rows is
+  what made the single old number unreadable, and the spread per call (28–2187
+  tok/s) is why a window rather than a turn is the unit. `--replay` runs the
+  plugin's real `prefillReport` over events rebuilt from those rows: replaying
+  this session's last 60 minutes, the plugin's first window read 1369.3 tok/s
+  against the 1373.8 tok/s the provider recorded for that same first call — 0.3%
+  apart. Two caveats print with the table. That first window tests the arithmetic
+  and not the clock, because replay synthesizes text at the recorded block start;
+  delivery latency only appears against a trace exported by the running plugin
+  (`--trace`). And the pooled rate reads 322 tok/s where the measured pooled rate
+  is 1107, because a later call's window is the whole gap since the previous call
+  with every tool run of it inside: that is the floor the popover labels,
+  quantified rather than asserted. Replay also warns when the calls it folds into
+  one turn sit more than 5 minutes apart, and its first synthetic chunk now lands
+  on a reasoning block's recorded start instead of 250 ms into it, which had been
+  making every replayed turn's TTFT late by exactly that much.
