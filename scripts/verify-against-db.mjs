@@ -39,7 +39,9 @@
  *
  * Usage:
  *   node scripts/verify-against-db.mjs [--latest | --session ses_x | --dir sub]
- *       [--minutes 30] [--trace turn.json] [--replay] [--json] [--selftest]
+ *       [--minutes 30 | --from 2026-12-06T01:30Z --to 2026-12-06T01:50Z]
+ *       [--calls 5] [--trace turn.json] [--replay] [--prompt-cap 200000] [--json]
+ *       [--selftest]
  *
  * The database is opened read-only. `--replay` needs the compiled meter:
  * `npm test` builds it into `.tmp-test/`.
@@ -65,10 +67,37 @@ const ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const DEFAULT_DB = path.join(homedir(), ".local/share/opencode/opencode.db");
 /** A reasoning block shorter than this streamed too little to measure a ratio. */
 const MIN_RATIO_CHARS = 120;
+/** `DEFAULT_MAX_PREFILL_TOK_PER_SEC` in client/meter.ts, which is also what the
+ * plugin uses when nothing is configured. A literal because the compiled meter
+ * is only loaded by the paths that need it. */
+const DEFAULT_PROMPT_CAP = 200000;
 
 // ---------------------------------------------------------------------------
 // Arguments
 // ---------------------------------------------------------------------------
+
+/** A flag argument that has to be a number: `Number("")` is 0 and `Number()`
+ * is NaN, and either would quietly change what this tool compares. */
+const num = (flag, raw) => {
+  const value = typeof raw === "string" && raw.trim() !== "" ? Number(raw) : Number.NaN;
+  if (!Number.isFinite(value)) {
+    throw new Error(`${flag} wants a number, got ${JSON.stringify(raw ?? "")}`);
+  }
+  return value;
+};
+
+/** A wall-clock bound: epoch milliseconds, or an ISO timestamp (`Z` for UTC, no
+ * suffix for the machine's local zone). */
+const wallclock = (flag, raw) => {
+  const asText = typeof raw === "string" ? raw.trim() : "";
+  const asNumber = Number(asText);
+  if (asText !== "" && Number.isFinite(asNumber) && asNumber > 1e11) return asNumber;
+  const parsed = Date.parse(asText);
+  if (Number.isNaN(parsed)) {
+    throw new Error(`${flag} wants epoch milliseconds or an ISO timestamp, got ${JSON.stringify(raw ?? "")}`);
+  }
+  return parsed;
+};
 
 function parseArgs(argv) {
   const args = {
@@ -77,6 +106,8 @@ function parseArgs(argv) {
     dir: null,
     minutes: 30,
     calls: 0,
+    from: null,
+    to: null,
     trace: null,
     promptCap: null,
     replay: false,
@@ -89,11 +120,22 @@ function parseArgs(argv) {
     if (key === "--db") args.db = path.resolve(next());
     else if (key === "--session") args.session = next();
     else if (key === "--dir") args.dir = next();
-    else if (key === "--minutes") args.minutes = Number(next());
-    else if (key === "--calls") args.calls = Number(next());
+    else if (key === "--minutes") args.minutes = num("--minutes", next());
+    else if (key === "--calls") args.calls = num("--calls", next());
+    else if (key === "--from") args.from = wallclock("--from", next());
+    else if (key === "--to") args.to = wallclock("--to", next());
     else if (key === "--trace") args.trace = next();
     else if (key === "--replay") args.replay = true;
-    else if (key === "--prompt-cap") args.promptCap = Number(next());
+    else if (key === "--prompt-cap") {
+      // A NaN cap silently switches the plugin's over-cap refusal off instead of
+      // tightening it, which is the one thing this tool must not do quietly.
+      args.promptCap = num("--prompt-cap", next());
+      if (args.promptCap < 1000 || args.promptCap > 2000000) {
+        throw new Error(
+          "--prompt-cap outside 1000..2000000 tok/s: the plugin clamps the setting to that range",
+        );
+      }
+    }
     else if (key === "--json") args.json = true;
     else if (key === "--selftest") args.selftest = true;
     // The default already is the most recently active session of the database.
@@ -258,7 +300,15 @@ function asNumber(value, fallback) {
 // Truth: a band, from what the rows prove
 // ---------------------------------------------------------------------------
 
-function measure(calls) {
+/** What the plugin divides by a window's time, per cache-counter shape. */
+const NUMERATOR_TEXT = {
+  folded: "prompt − cache reads",
+  disjoint: "input + cache writes",
+  mixed: "one numerator per model",
+};
+
+function measure(calls, options = {}) {
+  const turnFrom = options.turnFrom ?? null;
   const total = {
     calls: 0,
     generated: 0,
@@ -284,9 +334,26 @@ function measure(calls) {
     cacheLoadMs: 0,
     cacheLoadTokens: 0,
     cacheLoadSamples: 0,
+    cacheShape: "folded",
+    byModel: [],
+    laterPrefillTokPerSec: null,
     first: null,
     last: null,
   };
+  // Which numerator the plugin would divide by these windows' time, decided the
+  // way the plugin decides it: a call whose cache reads exceed its own prompt
+  // counter can only be reporting disjoint counters. Under folded counters the
+  // prompt counter already contains those reads, and counting them again as
+  // computation is exactly the bug this file exists to catch, so the verifier
+  // mirrors the plugin instead of using the numerator that happens to be in the
+  // database. The shape is a property of the provider rather than of a session:
+  // one disjoint-shaped call would otherwise hand a local model's warm turns a
+  // numerator with the cache in it twice, so the proof is made per model.
+  const disjointModels = new Set(
+    calls
+      .filter((call) => call.cacheRead > call.input + call.cacheWrite)
+      .map((call) => call.model),
+  );
   let prevCompleted = null;
   const perCall = calls.map((call) => {
     const generated = call.output + call.reasoning;
@@ -294,9 +361,15 @@ function measure(calls) {
     // The provider's own answer to the question the beta plugin estimates: when
     // the first token of this call arrived, and how many tokens it had to
     // compute to get there. Cache reads stay out of the numerator on purpose:
-    // a restored prompt was not read, it was restored.
+    // a restored prompt was not read, it was restored. `ttftMs` is 0 when the row
+    // has no first-token time, and every rate built on it is then null: most
+    // assistant rows in this database have no `time.firstToken` at all, and a
+    // missing measurement must not become a measurement of zero.
     const ttftMs = call.firstToken > call.created ? call.firstToken - call.created : 0;
-    const computed = call.input + call.cacheWrite;
+    const disjoint = disjointModels.has(call.model);
+    const computed = disjoint
+      ? call.input + call.cacheWrite
+      : Math.max(0, call.input + call.cacheWrite - call.cacheRead);
     total.calls += 1;
     total.generated += generated;
     total.output += call.output;
@@ -332,7 +405,12 @@ function measure(calls) {
     total.last = total.last === null ? call.completed : Math.max(total.last, call.completed);
     return {
       id: call.id,
+      created: call.created,
+      model: call.model,
+      shape: disjoint ? "disjoint" : "folded",
       generated,
+      input: call.input,
+      cacheWrite: call.cacheWrite,
       output: call.output,
       reasoning: call.reasoning,
       prompt: call.input + call.cacheRead + call.cacheWrite,
@@ -354,11 +432,64 @@ function measure(calls) {
   });
   total.prefillTokPerSec = perSecond(total.prefillTokens, total.prefillMs);
   total.cacheLoadTokPerSec = perSecond(total.cacheLoadTokens, total.cacheLoadMs);
+  // One shape, or two because the window spans providers whose counters differ.
+  const shapes = [...new Set(perCall.map((call) => call.shape))];
+  total.cacheShape = shapes.length === 1 ? shapes[0] : "mixed";
+  total.byModel = [...perCall
+    .reduce((byModel, call) => {
+      const row = byModel.get(call.model) ?? {
+        model: call.model,
+        shape: call.shape,
+        tokens: 0,
+        ms: 0,
+        calls: 0,
+      };
+      if (call.ttftMs > 0 && call.computed > 0) {
+        row.tokens += call.computed;
+        row.ms += call.ttftMs;
+        row.calls += 1;
+      }
+      byModel.set(call.model, row);
+      return byModel;
+    }, new Map())
+    .values()]
+    .map((row) => ({ ...row, tokPerSec: perSecond(row.tokens, row.ms) }))
+    .sort((a, b) => b.tokens - a.tokens);
   // The plugin's TTFT and its first prompt rate both describe its first call, so
-  // first-to-first is the comparison that means the same call on both sides; the
-  // pooled rate can only be read against the pooled measurement.
-  total.firstTtftMs = perCall.length > 0 ? perCall[0].ttftMs : 0;
-  total.firstPrefillTokPerSec = perCall.length > 0 ? perCall[0].prefillTokPerSec : null;
+  // first-to-first is the comparison that means the same call on both sides.
+  // "First" is the first call at or after where the traced turn began: the window
+  // this file reads is padded with seconds of clock tolerance, and inside that
+  // padding sits the previous turn's last call, whose prompt and TTFT would
+  // otherwise be handed to this turn's first window.
+  const inside =
+    turnFrom === null
+      ? perCall
+      : perCall.filter((call) => call.created >= turnFrom);
+  const head = inside.length > 0 ? inside[0] : perCall[0];
+  total.firstTtftMs = head !== undefined && head.ttftMs > 0 ? head.ttftMs : null;
+  total.firstPrefillTokPerSec = head !== undefined ? head.prefillTokPerSec : null;
+  // The other reading of the same row: `folded` is never proved, only assumed, and
+  // a cache-cold call of a disjoint provider looks exactly like it. Where the shape
+  // is an assumption the honest figure is a pair, so keep what this call's rate
+  // would be with counters that never held the cache reads.
+  total.firstShape = head?.shape ?? null;
+  total.firstComputed = head?.computed ?? 0;
+  total.firstCacheRead = head?.cacheRead ?? 0;
+  total.firstDisjointTokPerSec =
+    head !== undefined && head.ttftMs > 0
+      ? perSecond(head.input + head.cacheWrite, head.ttftMs)
+      : null;
+  // The pool the plugin's second rate is made of: every window but its first,
+  // which is the TTFT row. Pooling every call instead compares two different
+  // populations and prints the difference as a factor.
+  let laterTokens = 0;
+  let laterMs = 0;
+  for (const call of perCall) {
+    if (call === head || call.ttftMs <= 0 || call.computed <= 0) continue;
+    laterTokens += call.computed;
+    laterMs += call.ttftMs;
+  }
+  total.laterPrefillTokPerSec = perSecond(laterTokens, laterMs);
   total.tokPerSecCeiling = perSecond(total.generated, total.streamedMs);
   total.tokPerSecOverSpan = perSecond(total.generated, total.spanMs);
   total.outOnlyCeiling = perSecond(total.output, total.streamedMs);
@@ -402,33 +533,48 @@ function compare(summary, truth, plugin = null) {
     note,
   }));
   if (plugin !== null) {
-    // The beta's own numbers: the plugin's TTFT against the row the provider
-    // wrote for the same call, and the prompt rate both sides divide the same
-    // way. A claimed rate of `null` is a refusal, and prints as one.
+    // The beta's own numbers. Each row names the numerator it divides: the
+    // plugin and these rows reach the cache-shape decision independently, and a
+    // folded-versus-disjoint disagreement is the difference between a matching
+    // pair and a 1.7x factor about nothing. A `null` is a refusal, and a provider
+    // row with no first-token time is a missing measurement; both print as a
+    // dash, because both mean "no number here" rather than a rate of zero.
+    const shapeNote =
+      !plugin.cacheShape || truth.cacheShape === "mixed"
+        ? ` · rows divide ${NUMERATOR_TEXT[truth.cacheShape]}`
+        : plugin.cacheShape === truth.cacheShape
+          ? ` · both divide ${NUMERATOR_TEXT[truth.cacheShape]}`
+          : ` · plugin divides ${NUMERATOR_TEXT[plugin.cacheShape]}, rows ${NUMERATOR_TEXT[truth.cacheShape]}`;
     rows.push({
       label: "prefill / TTFT ms",
-      claimed: plugin.prefillMs ?? "—",
+      claimed: plugin.prefillMs,
       real: truth.firstTtftMs,
+      fmt: (value) => (typeof value === "number" && Number.isFinite(value) ? fmtMs(value) : "—"),
       factor: ratio(plugin.prefillMs, truth.firstTtftMs),
       note: "turn start → first token: plugin clock vs the provider's row",
     });
     rows.push({
       label: "prompt tok/s (β) 1st",
-      // A refusal prints as a dash rather than as a measurement of zero.
-      claimed: plugin.tokPerSec ?? "—",
-      real: truth.firstPrefillTokPerSec ?? 0,
+      claimed: plugin.tokPerSec,
+      real: truth.firstPrefillTokPerSec,
+      fmt: fmtRate,
       factor: ratio(plugin.tokPerSec, truth.firstPrefillTokPerSec),
-      note: `one call both sides · β window verdict: ${plugin.verdict}`,
+      note: `one call both sides · β window verdict: ${plugin.verdict}${shapeNote}`,
     });
     rows.push({
       label: "prompt tok/s (β) pooled",
-      claimed: plugin.pooled ?? "—",
-      real: truth.prefillTokPerSec ?? 0,
-      factor: ratio(plugin.pooled, truth.prefillTokPerSec),
+      claimed: plugin.pooled,
+      real: truth.laterPrefillTokPerSec,
+      fmt: fmtRate,
+      factor: ratio(plugin.pooled, truth.laterPrefillTokPerSec),
       note:
-        `over ${plugin.samples} later window${plugin.samples === 1 ? "" : "s"} · below the` +
-        " measured rate by design: these windows are whole gaps between calls and hold every" +
-        " tool run in them, which is what the popover labels queue included",
+        `over ${plugin.samples} later window${plugin.samples === 1 ? "" : "s"}` +
+        (plugin.samples === 0
+          ? ", none of which claimed a rate"
+          : " · below the measured rate by design: these windows are whole gaps between" +
+            " calls and hold every tool run in them, which is what the popover labels queue" +
+            " included") +
+        shapeNote,
     });
   }
   const rates = {
@@ -506,24 +652,48 @@ function compare(summary, truth, plugin = null) {
   }
   const ttftFactor = plugin === null ? null : ratio(plugin.prefillMs, truth.firstTtftMs);
   if (ttftFactor !== null && ttftFactor > 1.25) {
+    const floor =
+      truth.firstPrefillTokPerSec === null
+        ? ""
+        : `, so its prompt rate is a floor under the ${fmtRate(
+            truth.firstPrefillTokPerSec,
+          )} tok/s the provider measured for that same first call`;
     flags.push(
       `the plugin's TTFT is ${fmtX(ttftFactor)} of the provider's own (${fmtMs(plugin.prefillMs)} against ${fmtMs(
         truth.firstTtftMs,
-      )}): the extra is delivery and queueing this plugin cannot see, so its prompt rate is a floor under the ${fmtRate(
-        truth.firstPrefillTokPerSec,
-      )} tok/s the provider measured for that same first call`,
+      )}): the extra is delivery and queueing this plugin cannot see${floor}`,
     );
   }
   if (ttftFactor !== null && ttftFactor < 0.8) {
     flags.push(
       `the plugin measured a shorter TTFT (${fmtMs(plugin.prefillMs)}) than the provider recorded (${fmtMs(
         truth.firstTtftMs,
-      )}): the turn was anchored after the request started, so its prompt rate is too high by ${fmtX(1 / ttftFactor)}`,
+      )}): the turn was anchored after the request started, so its prompt rate is too high by up to ${fmtX(1 / ttftFactor)}`,
     );
   }
   // First call against first call: the pooled rate is below the measured one for
   // a structural reason (tool runs inside its windows), so flagging that would be
   // flagging the label rather than a mistake.
+  // The counter shape is a property of the provider, and a turn where the cache
+  // reads do not exceed the prompt counter cannot tell the two apart. Both sides
+  // then divide the smaller numerator, so print the cost of the assumption rather
+  // than letting one rate stand as if it had been measured.
+  if (
+    plugin !== null &&
+    plugin.tokPerSec !== null &&
+    truth.firstShape === "folded" &&
+    truth.firstCacheRead > 0 &&
+    truth.firstDisjointTokPerSec !== null &&
+    truth.firstDisjointTokPerSec > truth.firstPrefillTokPerSec
+  ) {
+    flags.push(
+      `neither side can prove the cache-counter shape of this call: with disjoint counters its` +
+        ` numerator would be ${fmtK(truth.firstComputed + truth.firstCacheRead)} rather than` +
+        ` ${fmtK(truth.firstComputed)} tokens, and its rate ${fmtX(
+          truth.firstDisjointTokPerSec / truth.firstPrefillTokPerSec,
+        )} higher (${fmtRate(truth.firstDisjointTokPerSec)} tok/s)`,
+    );
+  }
   const promptFactor =
     plugin === null ? null : ratio(plugin.tokPerSec, truth.firstPrefillTokPerSec);
   if (promptFactor !== null && promptFactor > 1.25) {
@@ -532,7 +702,31 @@ function compare(summary, truth, plugin = null) {
         plugin.tokPerSec,
       )} vs ${fmtRate(
         truth.firstPrefillTokPerSec,
-      )} tok/s for that same first call): the numerator held tokens this window never computed — a counter shape read the wrong way, or one payload closing several calls`,
+      )} tok/s for that same first call): the numerator held tokens this window never computed, and a prompt counter read as the wrong cache shape is how that happens`,
+    );
+  }
+  // The two sides decide the counter shape independently: the plugin from the
+  // steps it watched, these rows from the calls it read. Disagreeing means the
+  // steps do not cover the calls the way this file assumes, and comparing the two
+  // rates would be comparing two different numerators.
+  if (
+    plugin !== null &&
+    plugin.cacheShape &&
+    truth.cacheShape &&
+    truth.cacheShape !== "mixed" &&
+    plugin.cacheShape !== truth.cacheShape
+  ) {
+    flags.push(
+      `the plugin divided ${NUMERATOR_TEXT[plugin.cacheShape]} where these rows divide` +
+        ` ${NUMERATOR_TEXT[truth.cacheShape]}: its steps group this window's calls differently` +
+        " than the provider's rows do, so its rate is not comparable with these",
+    );
+  }
+  if (plugin !== null && plugin.tokPerSec !== null && truth.firstPrefillTokPerSec === null) {
+    flags.push(
+      "the provider recorded no first-token time for the call this window begins with, so the" +
+        " two prompt tok/s rows have nothing to divide: the β rate stands alone here rather" +
+        " than agreeing with a measurement",
     );
   }
   const payloadRatio = ratio(summary.steps, truth.calls);
@@ -662,12 +856,11 @@ function replay(calls, options) {
       state.steps,
       summary.prefillMs,
       "auto",
-      options.promptCap ?? 200000,
+      options.promptCap ?? DEFAULT_PROMPT_CAP,
     );
     const firstRate = prompt.first?.tokPerSec ?? null;
     results[variant.name] = {
       ...summary,
-      prefillTokPerSec: summary.prefillMs === null ? null : firstRate,
       // Verdict plus its number when there is one: the shortest honest summary
       // of what the popover would have printed for this payload shape.
       promptVerdict:
@@ -676,7 +869,6 @@ function replay(calls, options) {
           : `${prompt.first?.verdict ?? "no window"}` +
             (firstRate === null ? "" : ` ${fmtRate(firstRate)}`),
       pooledPromptTokPerSec: prompt.pooledTokPerSec,
-      promptSamples: prompt.samples,
     };
   }
   return results;
@@ -707,6 +899,8 @@ const fmtK = (value) => {
     ? `${(n / 1000).toFixed(Math.abs(n) >= 10_000 ? 0 : 1)}k`
     : String(Math.round(n));
 };
+/** A table cell: `fmtK` reads null as 0, and a dash is the truth. */
+const fmtCell = (value) => (value === null || value === undefined ? "—" : fmtK(value));
 const fmtMs = (ms) => {
   const value = Number(ms ?? 0);
   return value < 1000 ? `${Math.round(value)}ms` : `${(value / 1000).toFixed(1)}s`;
@@ -764,10 +958,30 @@ function renderReport(session, truth, beforeCalls = 0, history = null, windowNot
   // each call's first token arrived, so prompt throughput needs no guess here.
   console.log(
     `  prompt processing: ${fmtRate(total.prefillTokPerSec)} tok/s over ${fmtK(total.prefillTokens)}` +
-      ` computed tok in ${fmtMs(total.prefillMs)}` +
+      // Which of the two cache-counter readings these are: the same counters
+      // divided the other way differ by the cache reads, which is most of a
+      // warm agent turn, so the numerator is part of the number.
+      ` tok (${NUMERATOR_TEXT[total.cacheShape]}) in ${fmtMs(total.prefillMs)}` +
       ` (${total.prefillSamples} call${total.prefillSamples === 1 ? "" : "s"},` +
-      ` per call ${fmtRate(total.prefillSlowest)}..${fmtRate(total.prefillFastest)} tok/s)`,
+      ` per call ${fmtRate(total.prefillSlowest)}..${fmtRate(total.prefillFastest)} tok/s` +
+      // The population the plugin's pooled row is measured against: every call but
+      // the first, which is the TTFT row.
+      (total.laterPrefillTokPerSec === null
+        ? ""
+        : ` · after the first call ${fmtRate(total.laterPrefillTokPerSec)} tok/s)`),
   );
+  // A window over two providers whose counters differ has no single numerator, so
+  // the aggregate above is two rates wearing one number: say what each model was
+  // divided by rather than let the total stand for both.
+  if (total.cacheShape === "mixed") {
+    for (const model of total.byModel.slice(0, 4)) {
+      console.log(
+        `    ${String(model.model ?? "?").padEnd(24)} ${fmtRate(model.tokPerSec)} tok/s over` +
+          ` ${fmtK(model.tokens)} tok (${NUMERATOR_TEXT[model.shape]}) in ${fmtMs(model.ms)}` +
+          ` (${model.calls} calls)`,
+      );
+    }
+  }
   console.log(
     `  cache load: ${fmtRate(total.cacheLoadTokPerSec)} tok/s over ${fmtK(total.cacheLoadTokens)}` +
       ` cached tok in ${fmtMs(total.cacheLoadMs)} (${total.cacheLoadSamples} call${
@@ -784,7 +998,8 @@ function renderReport(session, truth, beforeCalls = 0, history = null, windowNot
         `  ${String(call.generated).padStart(7)}  ${fmtMs(call.streamedMs).padStart(8)}` +
         `  ${fmtMs(call.spanMs).padStart(6)}  ${fmtRate(call.charsPerReasoningToken).padStart(6)}` +
         `  ${fmtRate(call.reasoningCharsPerSec).padStart(7)}  ${fmtK(call.prompt).padStart(8)}` +
-        `  ${fmtMs(call.ttftMs).padStart(8)}  ${fmtRate(call.prefillTokPerSec).padStart(8)}`,
+        `  ${(call.ttftMs > 0 ? fmtMs(call.ttftMs) : "—").padStart(8)}` +
+        `  ${fmtRate(call.prefillTokPerSec).padStart(8)}`,
     );
   }
 }
@@ -795,8 +1010,8 @@ function renderComparison(comparison) {
   console.log("                      claimed         real   factor   note");
   for (const line of comparison.rows) {
     console.log(
-      `  ${String(line.label).padEnd(20)} ${String(fmtK(line.claimed)).padStart(10)}` +
-        ` ${String(fmtK(line.real)).padStart(12)} ${String(
+      `  ${String(line.label).padEnd(20)} ${String((line.fmt ?? fmtCell)(line.claimed)).padStart(10)}` +
+        ` ${String((line.fmt ?? fmtCell)(line.real)).padStart(12)} ${String(
           line.factor === null ? "—" : fmtX(line.factor),
         ).padStart(8)}   ${line.note}`,
     );
@@ -884,7 +1099,8 @@ function renderReplay(replayed, truth) {
   console.log(
     `\n  β first window: ${firsts}` +
       ` (the provider measured ${fmtRate(truth.total.firstPrefillTokPerSec)} tok/s for that` +
-      " same first call)",
+      " same first call; the window this was replayed on is built from those same recorded" +
+      " first tokens, so the pair tests the arithmetic and not the clock)",
   );
   if (truth.total.maxGapMs > 300_000) {
     console.log(
@@ -1054,6 +1270,64 @@ function selftest() {
     true,
     "a TTFT shorter than the provider recorded means the turn was anchored after its request",
   );
+  // The verifier divides what the plugin divides. These fixtures prove disjoint
+  // counters (61k reads over a 500 tok prompt), so the numerator is
+  // `input + cache writes`; a plugin that assumed folded counters divided a
+  // different quantity, and that is not the same thing as a slower model.
+  assert.equal(truth.cacheShape, "disjoint");
+  assert.equal(truth.prefillTokens, 1_500, "1000 + 500 input, the reads not counted twice");
+  assert.equal(
+    compare(betaSummary, promptTruth, beta({ cacheShape: "folded" })).flags.some((flag) =>
+      flag.includes("the plugin divided"),
+    ),
+    true,
+    "two numerators are not two measurements of one thing",
+  );
+  const folded = measure([
+    {
+      id: "c",
+      created: 0,
+      completed: 3_000,
+      firstToken: 1_000,
+      input: 40_000,
+      output: 100,
+      reasoning: 0,
+      cacheRead: 39_000,
+      cacheWrite: 0,
+      visibleChars: 10,
+      streamedMs: 2_000,
+      reasoningChars: 0,
+      parts: [],
+    },
+  ]).total;
+  assert.equal(folded.cacheShape, "folded", "39k reads inside a 40k prompt is a folded counter");
+  assert.equal(folded.prefillTokens, 1_000, "the prompt counter already contains those reads");
+  assert.equal(folded.prefillTokPerSec, 1_000, "1000 computed tokens over 1 s, not 40000");
+  // The previous turn's last call, sitting inside the clock tolerance of this
+  // turn's start, is not this turn's first call: its prompt divided by this
+  // turn's TTFT would be the 1.7x factor this file exists to catch.
+  const padded = measure(calls, { turnFrom: 22_000 }).total;
+  assert.equal(padded.firstPrefillTokPerSec, 500, "the call at 22000 is this turn's first");
+  assert.equal(padded.firstTtftMs, 1_000);
+  assert.notEqual(
+    measure(calls).total.firstPrefillTokPerSec,
+    padded.firstPrefillTokPerSec,
+    "without the boundary the earlier call is the one compared",
+  );
+  // A provider row with no first-token time is a missing measurement: the β rate
+  // then stands alone rather than agreeing with something.
+  const unmeasured = { ...promptTruth, firstTtftMs: null, firstPrefillTokPerSec: null };
+  assert.ok(
+    compare(betaSummary, unmeasured, beta({})).flags.some((flag) => flag.includes("stands alone")),
+    "no first-token row is named, not read as a rate of zero",
+  );
+  assert.equal(
+    compare(betaSummary, promptTruth, beta({ tokPerSec: null })).flags.some((flag) =>
+      flag.includes("stands alone"),
+    ),
+    false,
+    "a refusal needs no company",
+  );
   console.log("selftest OK");
 }
 
@@ -1091,6 +1365,7 @@ function pluginPromptReport(trace, promptCap) {
       tokPerSec: null,
       pooled: null,
       samples: 0,
+      cacheShape: null,
       verdict: "steps have no payload counts — export the trace from the β build",
     };
   }
@@ -1103,15 +1378,20 @@ function pluginPromptReport(trace, promptCap) {
       tokPerSec: null,
       pooled: null,
       samples: 0,
+      cacheShape: null,
       verdict: "meter not built — run `npm test` to compare the β rate",
     };
   }
-  const report = meter.prefillReport(steps, prefillMs, "auto", promptCap ?? 200000);
+  const report = meter.prefillReport(steps, prefillMs, "auto", promptCap ?? DEFAULT_PROMPT_CAP);
   return {
     prefillMs,
     tokPerSec: report.first?.tokPerSec ?? null,
     pooled: report.pooledTokPerSec,
     samples: report.samples,
+    // Which numerator `prefillReport` just divided, read off the same proof the
+    // report used. Under `auto` a turn proves disjoint counters or assumes folded
+    // ones, and the assumption moves the rate by the cache reads.
+    cacheShape: meter.turnReportsSeparateCache(steps) ? "disjoint" : "folded",
     verdict:
       report.first?.verdict ?? "no first window (the turn was not observed from its start)",
   };
@@ -1149,13 +1429,30 @@ function main() {
                 observedFrom,
               )}, so calls before that are not this turn's doing`),
       }
-    : {
-        from: Date.now() - Math.max(1, args.minutes) * 60_000,
-        to: Number.MAX_SAFE_INTEGER,
-        note: `the last ${args.minutes} min (--minutes)`,
-      };
+    : args.from !== null || args.to !== null
+      ? {
+          from: args.from ?? 0,
+          to: args.to ?? Number.MAX_SAFE_INTEGER,
+          // UTC, because that is what an ISO timestamp without `Z` was read as on
+          // some machines and as local time on others: printing the epoch this tool
+          // actually used is the only unambiguous label.
+          note:
+            `--from ${new Date(args.from ?? 0).toISOString().slice(0, 16)}Z` +
+            (args.to === null ? "" : ` .. ${new Date(args.to).toISOString().slice(0, 16)}Z`),
+        }
+      : {
+          from: Date.now() - Math.max(1, args.minutes) * 60_000,
+          to: Number.MAX_SAFE_INTEGER,
+          note: `the last ${args.minutes} min (--minutes)`,
+        };
   let picked = all.filter((call) => call.created >= window.from && call.created <= window.to);
-  if (args.calls > 0) picked = picked.slice(-args.calls);
+  if (args.calls > 0 && !trace) picked = picked.slice(-args.calls);
+  // A trace names the turn it measured, and keeping only the last N calls of it
+  // would drop that turn's first call — the one both β rows are about.
+  const callNote =
+    args.calls > 0 && trace
+      ? `  note: --calls ${args.calls} ignored: the trace selects the calls it measured`
+      : null;
   if (picked.length === 0) {
     throw new Error(
       `no model calls in ${window.note} — the trace and the session do not overlap,` +
@@ -1171,13 +1468,18 @@ function main() {
     }),
     { output: 0, input: 0, cached: 0 },
   );
-  const truth = measure(picked);
+  const truth = measure(picked, {
+    // Where the traced turn began, with no clock tolerance: this only decides
+    // which call counts as "first" for the β rows.
+    turnFrom: trace?.turn?.startedAt ? Math.max(trace.turn.startedAt, observedFrom ?? 0) : null,
+  });
   if (args.json) {
     console.log(JSON.stringify({ db: args.db, backend: db.kind, session, history, ...truth }, null, 2));
     return;
   }
   console.log(`database ${args.db} [${db.kind}]`);
   renderReport(session, truth, before.length, history, window.note);
+  if (callNote) console.log(callNote);
   if (trace) {
     if (trace.turn?.startedAt && truth.total.last > 0 && trace.agentId) {
       // Nothing links a Paseo agent id to a provider session id, but a turn

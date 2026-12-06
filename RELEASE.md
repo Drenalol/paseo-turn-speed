@@ -257,14 +257,17 @@ Validation rules the registries enforce (worth keeping either way):
   print is what this entry calls back, so removing it for users who never enable
   the beta is the fix, not a regression beside it.
   Two of those guards count visible text, because Paseo keys a turn's reasoning
-  blocks by turn rather than by message: two thinking-only calls closed by one
-  payload cannot be told apart from one call, and only the payload count can
-  refuse that window. A payload that is provider history rather than a call — the
-  first since attach, a duplicate, a burst no window could decode — is excluded
-  from that count: an agent attached mid-turn used to have every window of its
-  turn refused as a payload that closed no step, which was a refusal about the
-  plugin's own attach and never about the turn.
-  Verified at 162 tests: prompt windows are covered both through the reducer
+  blocks by turn rather than by message: two calls whose only output was reasoning
+  arrive here as one block of text. What can tell them apart is the payload count,
+  so a payload absorbed without opening a step still costs a model call as soon as
+  it reports a prompt — otherwise the window after it is handed a prompt that is
+  not its own, which is what every thinking turn of a provider that keeps reasoning
+  out of `output` produces. A payload that is provider history rather than a call —
+  the first since attach, a duplicate with every counter unmoved, a burst no window
+  could decode — is what stays excluded from that count: an agent attached mid-turn
+  used to have every window of its turn refused as a payload that closed no step,
+  which was a refusal about the plugin's own attach and never about the turn.
+  Verified at 163 tests: prompt windows are covered both through the reducer
   (cold, warm, cache-only, unreported, grouped calls, a call whose usage arrived
   too fast to measure, a baseline learned inside the turn, disproved counter
   shape) and as refusals, and the row text for every verdict is pinned, including
@@ -272,23 +275,50 @@ Validation rules the registries enforce (worth keeping either way):
   a rate.
 - The beta measured against the provider's own rows, which is the only way its
   accuracy is knowable. OpenCode writes `time.firstToken` per call, so prompt
-  throughput needs no estimate there, and
-  `scripts/verify-against-db.mjs` now prints it beside the plugin's number in the
-  same column: over three sessions of this machine (165, 182 and 719 calls) the
-  provider measured 1107, 1378 and 1269 tok/s of computed prompt tokens against
-  48k, 63k and 88k tok/s of cache reads. That 40–70x ratio between the two rows is
-  what made the single old number unreadable, and the spread per call (28–2187
-  tok/s) is why a window rather than a turn is the unit. `--replay` runs the
-  plugin's real `prefillReport` over events rebuilt from those rows: replaying
-  this session's last 60 minutes, the plugin's first window read 1369.3 tok/s
-  against the 1373.8 tok/s the provider recorded for that same first call — 0.3%
-  apart. Two caveats print with the table. That first window tests the arithmetic
-  and not the clock, because replay synthesizes text at the recorded block start;
-  delivery latency only appears against a trace exported by the running plugin
-  (`--trace`). And the pooled rate reads 322 tok/s where the measured pooled rate
-  is 1107, because a later call's window is the whole gap since the previous call
-  with every tool run of it inside: that is the floor the popover labels,
-  quantified rather than asserted. Replay also warns when the calls it folds into
-  one turn sit more than 5 minutes apart, and its first synthetic chunk now lands
-  on a reasoning block's recorded start instead of 250 ms into it, which had been
-  making every replayed turn's TTFT late by exactly that much.
+  throughput needs no estimate there, and `scripts/verify-against-db.mjs` prints it
+  beside the plugin's number in the same column. Over four whole sessions of this
+  machine (719 to 2725 calls) the provider measured 721, 840, 839 and 1269 tok/s of
+  computed prompt tokens against 63k–106k tok/s of cache reads: that 50–126x ratio
+  between the two rows is what made the single old number unreadable, and the
+  477–1487 tok/s those same rows give call by call inside one dense 20-minute
+  window is why a window rather than a turn is the unit. `--replay` runs the
+  plugin's real `prefillReport` over events rebuilt from those rows: replayed first
+  windows read 669.1, 760.7, 85.3, 1846.7 and 1978.2 tok/s against the 669.5,
+  762.6, 85.3, 1846.8 and 1978.3 tok/s recorded for those same first calls
+  (0.02–0.25% apart), and a sixth window holding 260 computed tokens refused the
+  rate where the provider still divided. The replayed pair checks arithmetic rather
+  than clocks — replay puts text at the recorded block start — so delivery latency
+  only appears against a trace exported by the running plugin (`--trace`), which the
+  script prints as its own caveat now. The pooled row is the one number that is
+  knowingly low: its denominator is the whole gap since the previous call, so it
+  reads 1063.6 where the rows measure 1069.4 tok/s over a dense window and 322 where
+  they measure 1107 over an hour with idle stretches in it — the floor the popover
+  labels, quantified rather than asserted. Replay warns when the calls it folds into
+  one turn sit more than 5 minutes apart, and its first synthetic chunk lands on a
+  reasoning block's recorded start instead of 250 ms into it, which had been making
+  every replayed turn's TTFT late by exactly that much.
+- What measuring the verifier against the plugin then found. `measure()` divided
+  `input + cache writes` while the plugin divides `prompt − cache reads` under folded
+  counters, so on a call whose cache reads fit inside its prompt the two sides
+  printed rates 1.69x apart under a note claiming they divided the same quantity. It
+  now mirrors the plugin's decision, proving the counter shape per model rather than
+  per session because the shape is a property of the provider, and every row names
+  the numerator it divided. Where neither side can prove the shape — cache reads
+  small enough to have been inside the prompt counter, which is also what a
+  cache-cold call of a disjoint provider looks like — the script prints the price of
+  the assumption (`with disjoint counters its rate would be 1.69x higher, 2234.4
+  tok/s`) and the popover prints the matching line, since `auto` proves disjoint
+  counters and can never prove folded ones. Two rows compared the wrong pairs: the
+  traced turn's first call is now taken by the turn's own clock, where seconds of
+  clock tolerance had been handing the previous turn's last call to the next turn's
+  TTFT, and the pooled row is measured against the population it pools, not against
+  every call of the window. A provider row with no `time.firstToken` — most
+  assistant rows of this database — printed as a measurement of zero above "nothing
+  contradicted the measurement"; it prints as a dash, with a line saying the beta
+  rate stands alone. `--prompt-cap` outside a number silently switched the plugin's
+  over-cap refusal off, so flag arguments are validated, and `--from`/`--to` select
+  the window to reconcile. One guard was wrong in the meter rather than in the
+  script: an absorbed payload — a call whose reasoning never reached `output` —
+  stopped costing a call, which is every thinking turn of such a provider, leaving
+  the next window to divide a prompt that was not its own and print `ok`. It costs a
+  call as soon as it reports a prompt; the 163rd test is that case and no other.

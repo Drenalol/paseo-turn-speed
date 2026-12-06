@@ -403,6 +403,11 @@ export interface TraceExport {
     thinkingLateChars: number;
     prefillMs: number;
     messages: number;
+    /** Which of this turn's model calls closed this step, and therefore whether
+     * the step's own prompt has a window of its own to be divided by. Written by
+     * the `{ ...step }` spread, named here because the beta prompt rows read it
+     * and a trace without it cannot answer that question at all. */
+    payloads: number;
   }[];
   usageEvents: UsageEvent[];
   audit: string[];

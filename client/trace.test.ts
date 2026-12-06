@@ -362,6 +362,9 @@ test("the export carries everything the verification script compares", () => {
   assert.equal(exported.summary.calls, 1);
   assert.equal(exported.steps.length, 1);
   assert.equal(exported.steps[0].messages, 1);
+  // A window is only one model call's when its step says it closed the next
+  // payload of the turn, so the export has to carry that count.
+  assert.equal(exported.steps[0].payloads, 1);
   assert.equal(exported.usageEvents.length, 2);
   assert.equal(exported.audit.length, 1);
   assert.equal(JSON.parse(encodeTrace(exported)).turn.phase, "running");
