@@ -1467,19 +1467,66 @@ test("a window shared by several model calls claims no prompt rate", () => {
   assert.equal(report.first?.cacheLoadTokPerSec, null);
 });
 
-test("a payload that closed no step leaves every window unnameable", () => {
-  // A call that streamed no text: its payload accounts counters without opening
-  // a step, so the turn has one more payload than windows and the pairing of
-  // tokens with time no longer names a call.
+test("a call whose usage landed too fast to measure leaves every window unnameable", () => {
+  // Two calls, one step: the first call's usage arrived 40 ms after its text, a
+  // window with no rate resolution, so it accounted this turn's tokens without
+  // opening a step of its own. The one step closes the turn's second payload
+  // while being its first window, and a window whose tokens come from two calls
+  // may print no prompt rate.
   let s = startTurn();
-  s = reduceMeter(s, { t: "usage", at: 500, usage: { output: 0, input: 500 } });
-  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(40) });
-  s = reduceMeter(s, { t: "usage", at: 4000, usage: { output: 100, input: 4000 } });
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(200) });
+  s = reduceMeter(s, { t: "usage", at: 3000, usage: { output: 100, input: 4000 } });
   assert.equal(s.steps.length, 1);
-  assert.equal(s.steps[0].payloads, 2);
-  const report = prefillReport(s.steps, summarizeTurn(s, CPT, 4000).prefillMs, "auto");
-  assert.equal(report.first?.verdict, "unmatched-payload");
-  assert.equal(report.first?.tokPerSec, null);
+  // Reasoning rather than visible text: a visible id would name two calls in the
+  // next step and be refused as `several-calls`, which is the truer reason and
+  // wins. Here the only thing wrong with the window is the payload count.
+  s = reduceMeter(s, {
+    t: "text",
+    at: 3500,
+    key: "reasoning:t",
+    text: "b".repeat(200),
+    kind: "reasoning",
+  });
+  s = reduceMeter(s, { t: "usage", at: 3540, usage: { output: 160, input: 6000 } });
+  assert.equal(s.steps.length, 1, "a 40 ms decode window is refused, not opened");
+  s = reduceMeter(s, { t: "text", at: 5000, key: "m3", text: "c".repeat(400) });
+  s = reduceMeter(s, { t: "usage", at: 7000, usage: { output: 400, input: 9000 } });
+  assert.equal(s.steps.length, 2);
+  assert.deepEqual(
+    s.steps.map((step) => step.payloads),
+    [1, 3],
+    "the second step closed the turn's third payload",
+  );
+  const report = prefillReport(s.steps, summarizeTurn(s, CPT, 7000).prefillMs, "auto");
+  // The first window still names one call and keeps its rate; the window after
+  // it cannot say which call its tokens belong to.
+  assert.equal(report.first?.verdict, "ok");
+  assert.equal(report.calls[0]?.verdict, "unmatched-payload");
+  assert.equal(report.calls[0]?.tokPerSec, null);
+  assert.equal(report.samples, 0, "a refused window feeds no pooled rate");
+});
+
+test("a baseline learned inside the turn is history, not one of its calls", () => {
+  // Attach in the middle of a turn: the first payload can only be believed as a
+  // baseline, and counting it as a call would leave every window of that turn
+  // looking like a payload that closed no step — the refusal would be about the
+  // plugin's own attach, never about the turn.
+  let s = startTurn();
+  s = reduceMeter(s, {
+    t: "usage",
+    at: 200,
+    usage: { output: 5000, input: 900_000, cached: 800_000 },
+  });
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(400) });
+  s = reduceMeter(s, {
+    t: "usage",
+    at: 3000,
+    usage: { output: 5300, input: 904_000, cached: 890_000 },
+  });
+  assert.equal(s.steps.length, 1);
+  assert.equal(s.steps[0].payloads, 1);
+  const report = prefillReport(s.steps, summarizeTurn(s, CPT, 3000).prefillMs, "auto");
+  assert.equal(report.first?.verdict, "ok");
 });
 
 test("a turn that disproves the configured cache shape claims no prompt rate", () => {

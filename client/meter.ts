@@ -292,10 +292,12 @@ export interface MeterState {
   /** Accounted usage payloads since attach, absorbed ones included. */
   usageEvents: number;
   /**
-   * How many payloads had been accounted for when this turn opened. The
-   * difference against `usageEvents` tells a step whether every payload of its
-   * turn closed a step, and that is the only condition under which a prompt
-   * window may be called one model call's.
+   * A moving count of the payloads that were not one of this turn's model calls
+   * — provider history learned as a baseline, duplicates, bursts no window could
+   * decode — sitting just behind `usageEvents`. The difference between the two
+   * tells a step how many calls of its turn had been accounted when it closed,
+   * and one call per step is the only condition under which a prompt window may
+   * be called one model call's.
    */
   turnUsageBase: number;
   /** The last payload accounted for, verbatim (see `UsageEvent`). */
@@ -674,6 +676,18 @@ function applyUsage(
   ): MeterState => ({
     ...next,
     usageEvents: seq,
+    // Kept in step with `usageEvents` minus the payloads that were not one of
+    // this turn's calls, so a step can ask how many calls had been accounted
+    // when it closed. A payload the meter could only believe as a baseline —
+    // the first since attach, a duplicate, a burst no window could decode — is
+    // provider history rather than a call, and counting it would make every
+    // window of the turn look like a payload that closed no step. `rejected`
+    // for `too-short` is the opposite: that is this turn's work in a window too
+    // small to measure, and it really does leave a call with no step.
+    turnUsageBase:
+      outcome === "step" || (outcome === "rejected" && extra.rejectReason === "too-short")
+        ? next.turnUsageBase
+        : next.turnUsageBase + 1,
     lastUsageEvent: {
       seq,
       at,
@@ -1275,7 +1289,11 @@ export type PrefillVerdict =
   | "over-cap"
   /** Several model calls shared this stretch: the payload that closed it
    * reported the text of more than one, so most of its prompt was read after
-   * the window's first token, not before it. */
+   * the window's first token, not before it. Only visible text is counted
+   * towards this, because Paseo keys a turn's reasoning blocks by turn rather
+   * than by message: two calls of a thinking model that streamed no visible
+   * answer between them cannot be told apart here, and nothing but the payload
+   * count can catch that. */
   | "several-calls"
   /** A payload of this turn closed no step, so a call ran whose text this
    * plugin never saw: neither side of this window names a call. */
@@ -1381,7 +1399,10 @@ export interface PrefillReport {
  * own TTFT.
  *
  * Reads only: nothing here can change a rate, and no stored state is touched,
- * so the beta numbers cost nothing while the option is off.
+ * so the beta numbers cost nothing while the option is off. What the two
+ * structural checks look for is what a clock cannot see on its own: how many
+ * calls the closing payload reported, and whether every call of the turn closed
+ * a step of its own.
  */
 export function prefillReport(
   steps: readonly StepRecord[],
