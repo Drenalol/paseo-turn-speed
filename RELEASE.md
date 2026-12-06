@@ -8,7 +8,7 @@ How to ship a new version of this plugin and keep the three listings in sync.
 | --- | --- | --- |
 | GitHub | `main` + version tags | push |
 | npm [`paseo-turn-speed`](https://www.npmjs.com/package/paseo-turn-speed) | `npm publish` | manual |
-| Official [paseo.sh/plugins](https://paseo.sh/plugins) | npm artifact ([submission #475](https://github.com/getpaseo/plugins/issues/475), merged via PR #476) | bot opens a bump PR on each npm release; a reviewer merges |
+| Official [paseo.sh/plugins](https://paseo.sh/plugins) | npm artifact ([submission #475](https://github.com/getpaseo/plugins/issues/475), merged via PR #476) | a bot opens a bump PR and Paseo's maintainers merge it upstream — measured: 1.4.2 published 2026-11-25 05:00Z, its bump PR #3328 merged 23 h later. Not an action for us; until that merge the listing keeps resolving the previous pin |
 
 Local development stays on the directory source (`paseo plugin install "$(pwd)"`);
 public installs use `npm:paseo-turn-speed`. The listing's display metadata (icon,
