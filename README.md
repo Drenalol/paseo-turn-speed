@@ -123,8 +123,10 @@ provider config) — it feeds the `context 34k / 131k` line in the popover.
   the popover says under the rows. The rate divides only the tokens the model had
   to compute, `prompt − cache reads`, and that numerator depends on the counter
   shape the plugin infers: a turn whose own numbers disprove the configured shape
-  gets no rate at all, and cache writes stay out of it because Paseo reports
-  none. A window refuses the number rather than printing a divisible one: under
+  gets no rate at all, cache writes stay out of it because Paseo reports none,
+  and a turn that can prove neither shape — cache reads small enough to have been
+  inside the prompt counter, which is how a cache-cold call of a disjoint provider
+  looks too — prints a line saying the rate is the smaller of the two readings. A window refuses the number rather than printing a divisible one: under
   150 ms has no rate resolution, under 300 computed tokens measures the queue,
   above the prompt cap the prompt was misread, and a window that is not exactly
   one model call reading one prompt — one usage payload closing several calls, or

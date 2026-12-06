@@ -1506,6 +1506,34 @@ test("a call whose usage landed too fast to measure leaves every window unnameab
   assert.equal(report.samples, 0, "a refused window feeds no pooled rate");
 });
 
+test("a call that streamed only reasoning still costs a model call", () => {
+  // A provider that keeps reasoning out of `output`: the call streams its chain
+  // of thought, reports no new answer tokens, and the meter can only absorb the
+  // payload. It was still a call — it reported a prompt — and the step after it
+  // must not be handed that prompt as its own, however plausible the rate on
+  // offer looks.
+  let s = startTurn();
+  s = reduceMeter(s, {
+    t: "text",
+    at: 1000,
+    key: "reasoning:t",
+    text: "a".repeat(400),
+    kind: "reasoning",
+  });
+  s = reduceMeter(s, { t: "usage", at: 1400, usage: { output: 0, input: 1200, cached: 0 } });
+  assert.equal(s.steps.length, 0, "no answer tokens: the payload is absorbed, not a step");
+  s = reduceMeter(s, { t: "text", at: 2000, key: "m2", text: "b".repeat(400) });
+  s = reduceMeter(s, { t: "usage", at: 3400, usage: { output: 400, input: 1500, cached: 1000 } });
+  assert.equal(s.steps.length, 1);
+  assert.equal(s.steps[0].payloads, 2, "the step closed this turn's second payload");
+  const report = prefillReport(s.steps, summarizeTurn(s, CPT, 3400).prefillMs, "auto");
+  // 1000 ms of window and 500 computed tokens would otherwise divide into a
+  // rate: what is wrong with it is that the window is the first call's and the
+  // prompt the second's.
+  assert.equal(report.first?.verdict, "unmatched-payload");
+  assert.equal(report.first?.tokPerSec, null);
+  assert.equal(report.first?.cacheLoadTokPerSec, null);
+});
 test("a baseline learned inside the turn is history, not one of its calls", () => {
   // Attach in the middle of a turn: the first payload can only be believed as a
   // baseline, and counting it as a call would leave every window of that turn

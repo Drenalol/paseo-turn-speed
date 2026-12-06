@@ -268,6 +268,15 @@ export function makeSpeedDetails(
             are floors
           </Text>
         ) : null}
+        {prefill?.shapeAssumed ? (
+          // The one assumption the numerator rests on. A turn proves disjoint
+          // counters and can never prove folded ones, so where the cache carried
+          // the prompt this row divides the smaller of two possible numerators.
+          <Text style={styles.label}>
+            prompt rate assumes the prompt counter already holds the cache reads: separate
+            counters would make it a floor
+          </Text>
+        ) : null}
         <Row
           styles={styles}
           label="tokens"

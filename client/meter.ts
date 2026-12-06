@@ -672,7 +672,16 @@ function applyUsage(
     next: MeterState,
     outcome: UsageEvent["outcome"],
     windowMs: number,
-    extra: { rejectReason?: "too-fast" | "too-short"; promptClamped?: boolean } = {},
+    extra: {
+      rejectReason?: "too-fast" | "too-short";
+      promptClamped?: boolean;
+      /** Overrides the rule below. A payload the meter absorbed without opening a
+       * step still cost a model call when it carried prompt counters or found
+       * text already streaming: a thinking-only call whose provider keeps
+       * reasoning out of `output` looks exactly like that, and its prompt is what
+       * the next window would divide by the wrong stretch. */
+      countsAsCall?: boolean;
+    } = {},
   ): MeterState => ({
     ...next,
     usageEvents: seq,
@@ -683,9 +692,11 @@ function applyUsage(
     // provider history rather than a call, and counting it would make every
     // window of the turn look like a payload that closed no step. `rejected`
     // for `too-short` is the opposite: that is this turn's work in a window too
-    // small to measure, and it really does leave a call with no step.
+    // small to measure, and it really does leave a call with no step — as does an
+    // absorbed payload that carried a prompt, which `countsAsCall` below asserts.
     turnUsageBase:
-      outcome === "step" || (outcome === "rejected" && extra.rejectReason === "too-short")
+      extra.countsAsCall ??
+      (outcome === "step" || (outcome === "rejected" && extra.rejectReason === "too-short"))
         ? next.turnUsageBase
         : next.turnUsageBase + 1,
     lastUsageEvent: {
@@ -750,8 +761,19 @@ function applyUsage(
   }
   if (state.phase !== "running") return accounted(withCounters, "absorbed", 0);
   if (outDelta.amount <= 0) {
-    // No new answer tokens: refresh counters without opening a step.
-    return accounted({ ...withCounters, calibInput: null, stepRejected: null }, "absorbed", 0);
+    // No new answer tokens: refresh counters without opening a step. Whether
+    // that was a call is a separate question, and answering "no" for every
+    // absorbed payload would hide a gap: prompt counters that moved, or text
+    // already streaming since the last step, mean a call did run and left no
+    // window of its own, so the next step must not be handed its prompt.
+    const carriedWork =
+      inDelta.amount + cachedDelta.amount + cacheWriteDelta.amount > 0 || state.liveChars > 0;
+    return accounted(
+      { ...withCounters, calibInput: null, stepRejected: null },
+      "absorbed",
+      0,
+      { countsAsCall: carriedWork },
+    );
   }
   const stepStart = state.stepFirstTextAt ?? state.prevStepEndAt ?? state.startedAt ?? at;
   const stepDecodeMs = Math.max(0, at - stepStart - waitOverlap(state, stepStart, at));
@@ -1289,11 +1311,10 @@ export type PrefillVerdict =
   | "over-cap"
   /** Several model calls shared this stretch: the payload that closed it
    * reported the text of more than one, so most of its prompt was read after
-   * the window's first token, not before it. Only visible text is counted
-   * towards this, because Paseo keys a turn's reasoning blocks by turn rather
-   * than by message: two calls of a thinking model that streamed no visible
-   * answer between them cannot be told apart here, and nothing but the payload
-   * count can catch that. */
+   * the window's first token, not before it. Only visible text counts towards
+   * this, because Paseo keys a turn's reasoning blocks by turn rather than by
+   * message; a call that streamed no visible answer is caught by the payload
+   * count instead, which it pays for as soon as it reports a prompt. */
   | "several-calls"
   /** A payload of this turn closed no step, so a call ran whose text this
    * plugin never saw: neither side of this window names a call. */
@@ -1392,6 +1413,18 @@ export interface PrefillReport {
   pooledTokPerSec: number | null;
   /** How many call windows fed `pooledTokPerSec`. */
   samples: number;
+  /**
+   * True when the numerator rests on an assumption rather than on evidence:
+   * `cacheCounting: auto`, no step of the turn proved disjoint counters, and at
+   * least one window had cache reads. With folded counters the prompt counter
+   * already contains those reads and the numerator is `prompt − cache`; with
+   * disjoint ones it never contained them and the numerator is the whole
+   * `prompt`. A turn proves disjoint counters and never proves folded ones, so
+   * where cache reads exist this turn cannot tell which of the two it divided.
+   * The rate printed under this flag is the best number available and is marked
+   * with the `≈` the plugin uses for everything it estimates.
+   */
+  shapeAssumed: boolean;
 }
 
 /**
@@ -1457,8 +1490,13 @@ export function prefillReport(
     calls,
     pooledTokPerSec: samples > 0 && computed > 0 && ms > 0 ? computed / (ms / 1000) : null,
     samples,
+    shapeAssumed:
+      cacheCounting === "auto" &&
+      !provedSeparate &&
+      windows.some((window) => window.cachedTokens > 0),
   };
 }
+
 export function summarizeTurn(
   state: MeterState,
   charsPerToken: number,
