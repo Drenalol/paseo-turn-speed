@@ -232,3 +232,32 @@ Validation rules the registries enforce (worth keeping either way):
   refusal reasons, the prompt clamp, and the verdict round trip through the host.
   `verify-against-db --replay` reports `unmeasured` and `refused` per variant,
   and fails a variant that credits more than the window generated.
+- Prompt processing speed (beta), answering issue #7 asking for prompt t/s
+  rather than a TTFT duration. Off by default and marked β wherever it appears:
+  Paseo reports no prefill timing (`AgentUsage` is six counters whose schema
+  strips extra fields), so the window is this plugin's own clock and its
+  denominator also holds queueing and network. A window shows only what it can
+  pay for — tok/s over `prompt − cache reads`, `cache load` tok/s when the cache
+  served the prompt (a property of memory and storage, never printed as a model
+  speed), and refusals with reasons for windows under 150 ms, under 300 computed
+  tokens, above the prompt-rate cap, or with no prompt counters at all. Calls
+  after the first use the parked windows the meter already built, pooled by
+  tokens rather than averaged, labelled *queue included*: prompt throughput on a
+  local server, a floor on a hosted one. This also takes back the inflated
+  number the old row printed wherever cache reads are folded into the prompt
+  counter — a 120k prompt 98% served from cache over 1.6 s used to read
+  75k tok/s, where the model had 2000 tokens to compute.
+  Structural refusals come before the arithmetic: a window is a rate only when
+  it is exactly one model call reading one prompt, so a step whose usage payload
+  streamed several calls, a turn with a payload that closed no step, and a turn
+  whose own numbers disprove the configured cache-counter shape all keep their
+  duration and print why they print no number. A cache-load row appears only
+  when the cache carried the prompt rather than a sliver of it. Off, the
+  `prefill / TTFT` row prints no prompt rate anywhere — the rate it used to
+  print is what this entry calls back, so removing it for users who never enable
+  the beta is the fix, not a regression beside it.
+  Verified at 161 tests: prompt windows are covered both through the reducer
+  (cold, warm, cache-only, unreported, grouped calls, unmatched payload,
+  disproved counter shape) and as refusals, and the row text for every verdict is
+  pinned, including that a refused window keeps the duration and names what it
+  measured instead of a rate.

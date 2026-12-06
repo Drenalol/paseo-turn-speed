@@ -21,6 +21,13 @@ export const preferences = defineSettings({
     showCacheInPill: z.boolean().default(false),
     /** How the provider reports cache reads relative to the prompt counter. */
     cacheCounting: z.enum(["auto", "inclusive", "separate"]).default("auto"),
+    /** Prompt processing speed (beta): tok/s over the prompt tokens a model
+     * call had to compute, cache-load tok/s beside it, and a pooled rate over
+     * the turn's later calls. Off by default, because Paseo reports no
+     * provider-side prefill timing: the window is this plugin's own clock, and
+     * its denominator also holds queueing and network, so on a hosted provider
+     * the number is a floor rather than a measurement. */
+    promptSpeed: z.boolean().default(false),
     /** Show the raw usage payloads and the red-flag audit in the popover: what
      * the provider reported, what each difference bought, and which of the
      * turn's numbers cannot be true at the same time. */
@@ -28,6 +35,12 @@ export const preferences = defineSettings({
     /** Usage steps implying a faster decode than this are misattributed
      * (late usage from a previous message) and get dropped from the turn. */
     maxPlausibleTokPerSec: z.number().int().min(50).max(100000).default(400),
+    /** Prompt-processing windows implying a faster prompt rate than this
+     * measure a queue or a misattributed prompt rather than a model computing,
+     * so the window is refused a rate. Deliberately far above
+     * `maxPlausibleTokPerSec`: a warm cache is legitimately read at tens of
+     * thousands of tokens per second. */
+    maxPlausiblePrefillTokPerSec: z.number().int().min(1000).max(2000000).default(200000),
   }),
 });
 

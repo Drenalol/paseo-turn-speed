@@ -19,6 +19,7 @@ export function makeSettingsScreen(onSaved: () => void): ComponentType<PluginSur
     const stateDoc = useSettings(meterState);
     const [manualDraft, setManualDraft] = useState("");
     const [rateDraft, setRateDraft] = useState("");
+    const [prefillRateDraft, setPrefillRateDraft] = useState("");
 
     const label = { color: theme.colors.foreground };
     const muted = { color: theme.colors.foregroundMuted, fontSize: 12 };
@@ -170,6 +171,41 @@ export function makeSettingsScreen(onSaved: () => void): ComponentType<PluginSur
               ]}
               onValueChange={(v) => save({ cacheCounting: v })}
             />
+          </SettingsCard>
+        </SettingsSection>
+        <SettingsSection
+          title="Prompt processing speed"
+          info="Beta. Paseo reports no prefill timing of its own, so the windows are this plugin's own clock: the turn's TTFT for the first call, then from one call's usage to the next call's first token. On a local server that is a prompt being read; on a hosted one the same window also holds queueing and network, which is why every number in this group is a floor. Only a window that is one model call reading one prompt gets a rate — and a prompt the cache restored without computing it is reported as cache load, which is a memory figure rather than a model one."
+        >
+          <SettingsCard>
+            <SettingsSwitch
+              label="Show prompt processing speed (beta)"
+              hint="Adds to the turn popover: tok/s over the prompt tokens the model had to compute, a cache-load row when the cache carried the prompt, and a rate pooled over the turn's later calls. Off prints no prompt rate anywhere, including the one this row used to guess from the whole prompt."
+              value={values.promptSpeed}
+              onValueChange={(v) => save({ promptSpeed: v })}
+            />
+            {values.promptSpeed ? (
+              <>
+                <SettingsInput
+                  label="Implausible prompt rate (tok/s)"
+                  hint="A prompt window implying a faster rate than this measures a queue or a misread prompt rather than a model computing, so it is refused a number. Prompt processing runs far above decode rates, and a cache read above that again."
+                  initialValue={String(values.maxPlausiblePrefillTokPerSec)}
+                  placeholder="200000"
+                  onChangeText={setPrefillRateDraft}
+                />
+                <SettingsAction
+                  label="Apply"
+                  actionLabel="Apply limit"
+                  onPress={() => {
+                    const parsed = Number.parseInt(prefillRateDraft, 10);
+                    if (Number.isFinite(parsed) && parsed >= 1000 && parsed <= 2000000) {
+                      save({ maxPlausiblePrefillTokPerSec: parsed });
+                    }
+                  }}
+                />
+              </>
+            ) : null}
+            {settings.saveError ? <Text style={error}>{settings.saveError}</Text> : null}
           </SettingsCard>
         </SettingsSection>
         <SettingsSection

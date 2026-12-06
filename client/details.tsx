@@ -3,7 +3,16 @@ import { useEffect, useMemo, useReducer, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { useSettings } from "@getpaseo/plugin/client";
-import { approx, fmtDuration, fmtPercent, fmtRate, fmtTokPerSec, fmtTokens } from "./format";
+import {
+  approx,
+  fmtDuration,
+  fmtPercent,
+  fmtPromptTokPerSec,
+  fmtTokPerSec,
+  fmtTokens,
+  prefillVerdictText,
+} from "./format";
+import { prefillReport } from "./meter";
 import type { AgentSpeedStore } from "./store";
 import { EMPTY_TEAM, type TeamView } from "./team";
 import {
@@ -30,7 +39,16 @@ function buildStyles(theme: PluginButtonContentProps["theme"], compact: boolean)
     model: { color: theme.colors.foregroundMuted, fontSize: 11, flexShrink: 1 },
     row: { flexDirection: "row" as const, justifyContent: "space-between" as const, gap: 12 },
     label: { color: theme.colors.foregroundMuted, fontSize: 12 },
-    value: { color: theme.colors.foreground, fontSize: 12, fontVariant: ["tabular-nums" as const] },
+    // Rows are short by construction, but a refusal reason plus a duration can
+    // still outgrow a 220-point popover: let the value wrap and keep it against
+    // the right edge where every other number sits.
+    value: {
+      color: theme.colors.foreground,
+      fontSize: 12,
+      fontVariant: ["tabular-nums" as const],
+      flexShrink: 1,
+      textAlign: "right" as const,
+    },
     hint: { color: theme.colors.statusWarning, fontSize: 11, marginTop: 2 },
     trace: {
       color: theme.colors.foregroundMuted,
@@ -111,26 +129,43 @@ export function makeSpeedDetails(
           if (ok) onPrefsSaved();
         });
     };
-    const prefillRate =
-      summary.firstStepPromptTokens !== null && summary.prefillMs !== null && summary.prefillMs > 0
-        ? summary.firstStepPromptTokens / (summary.prefillMs / 1000)
-        : null;
-    // With a warm prefix cache the model restores the prompt instead of
-    // prefilling it: dividing new tokens by TTFT then measures cache load and
-    // queueing, not prefill speed, so only the honest pieces are shown.
+    // Prompt processing is the beta measurement (`promptSpeed`). Paseo reports
+    // no provider-side prefill timing, so every window here is this plugin's
+    // own clock. Off, the row is a duration plus what the cache served — and
+    // that is a change for users who never open the beta, because the rate this
+    // row used to print divided the whole prompt by TTFT: 75k tok/s on a turn
+    // whose prompt the cache had already seen. On, `prefillReport` gives a rate
+    // only to a window that is one model call reading one prompt.
+    const prefill = prefs.promptSpeed
+      ? prefillReport(
+          state.steps,
+          summary.prefillMs,
+          prefs.cacheCounting,
+          prefs.maxPlausiblePrefillTokPerSec,
+        )
+      : null;
+    const firstWindow = prefill?.first ?? null;
+    const cacheLoad = firstWindow?.cacheLoadTokPerSec != null ? firstWindow : null;
+    const pooled = prefill?.pooledTokPerSec != null ? prefill : null;
+    // One caveat covers every number in this group, so it is said once rather
+    // than appended to each row that can barely fit its own value.
+    const showPrefillHint = firstWindow !== null || pooled !== null;
+    // Without a rate to show there is nothing to qualify: name the two halves
+    // of the prompt and let the duration speak. This is also what a live turn
+    // shows before the first call's usage has landed.
     const cacheDominant =
       summary.firstStepCachedTokens !== null &&
       (summary.firstStepPromptTokens ?? 0) <= summary.firstStepCachedTokens;
     const prefillValue =
       summary.prefillMs === null
         ? null
-        : cacheDominant
-          ? `${fmtTokens(summary.firstStepPromptTokens ?? 0, prefs.tokenFormat)} new + ${fmtTokens(
-              summary.firstStepCachedTokens ?? 0,
-              prefs.tokenFormat,
-            )} cached \u00b7 ${fmtDuration(summary.prefillMs)}`
-          : prefillRate !== null
-            ? `${fmtRate(prefillRate)} tok/s \u00b7 ${fmtDuration(summary.prefillMs)}`
+        : firstWindow
+          ? prefillVerdictText(firstWindow, prefs.tokenFormat)
+          : cacheDominant
+            ? `${fmtTokens(summary.firstStepPromptTokens ?? 0, prefs.tokenFormat)} new + ${fmtTokens(
+                summary.firstStepCachedTokens ?? 0,
+                prefs.tokenFormat,
+              )} cached \u00b7 ${fmtDuration(summary.prefillMs)}`
             : fmtDuration(summary.prefillMs);
     const noUsage = !state.sawUsage && state.phase !== "idle";
     // Diagnostics reads the meter's inputs, never its rates: the audit is the
@@ -202,7 +237,36 @@ export function makeSpeedDetails(
           />
         ) : null}
         {summary.prefillMs !== null ? (
-          <Row styles={styles} label="prefill / TTFT" value={prefillValue ?? "\u2014"} />
+          <Row
+            styles={styles}
+            label={prefs.promptSpeed ? "prefill / TTFT \u03b2" : "prefill / TTFT"}
+            value={prefillValue ?? "\u2014"}
+          />
+        ) : null}
+        {cacheLoad !== null ? (
+          <Row
+            styles={styles}
+            label={"cache load \u03b2"}
+            value={`${fmtPromptTokPerSec(cacheLoad.cacheLoadTokPerSec, prefs.tokenFormat)} \u00b7 ${fmtTokens(
+              cacheLoad.cachedTokens,
+              prefs.tokenFormat,
+            )} tok`}
+          />
+        ) : null}
+        {pooled !== null ? (
+          <Row
+            styles={styles}
+            label={"prompt tok/s \u03b2"}
+            value={`${fmtPromptTokPerSec(pooled.pooledTokPerSec, prefs.tokenFormat)} over ${
+              pooled.samples
+            } window${pooled.samples === 1 ? "" : "s"}`}
+          />
+        ) : null}
+        {showPrefillHint ? (
+          <Text style={styles.label}>
+            prompt and cache rates share their window with queueing: on a hosted provider both
+            are floors
+          </Text>
         ) : null}
         <Row
           styles={styles}

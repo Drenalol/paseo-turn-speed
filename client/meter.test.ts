@@ -4,9 +4,14 @@ import {
   cacheStats,
   calibrate,
   initialMeterState,
+  prefillReport,
+  prefillWindow,
   reduceMeter,
   summarizeTurn,
+  turnReportsSeparateCache,
   MAX_TEXT_GAP_MS,
+  MIN_PREFILL_TOKENS,
+  MIN_PREFILL_WINDOW_MS,
   REASONING_CHARS_PER_TOKEN,
   type MeterState,
 } from "./meter";
@@ -1339,4 +1344,164 @@ test("a model's remembered thinking verdict is in force from its first step", ()
   const other = reduceMeter(s, { t: "model_changed", model: "other" });
   assert.equal(other.thinkingExcluded, false);
   assert.equal(other.thinkingVerdictKnown, false);
+});
+
+test("prompt rate: the first call's TTFT over the tokens it had to compute", () => {
+  let s = startTurn();
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 2100, usage: { output: 100, input: 4000 } });
+  const sum = summarizeTurn(s, CPT, 2100);
+  const report = prefillReport(s.steps, sum.prefillMs, "auto");
+  assert.equal(report.first?.windowMs, 1000);
+  assert.equal(report.first?.computedTokens, 4000);
+  assert.equal(report.first?.verdict, "ok");
+  assert.equal(report.first?.tokPerSec, 4000);
+  assert.equal(report.first?.cacheLoadTokPerSec, null);
+  assert.equal(report.calls.length, 0);
+  assert.equal(report.pooledTokPerSec, null);
+  assert.equal(report.samples, 0);
+});
+
+test("a warm cache is not prompt processing: only computed tokens buy a rate", () => {
+  // 120k of prompt over 1.6 s divides into 75k tok/s, which is arithmetic
+  // about a cache the model never recomputed. The row printed exactly that for
+  // every provider folding cache reads into its prompt counter.
+  let s = startTurn();
+  s = reduceMeter(s, { t: "text", at: 1600, key: "m1", text: "a".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 3200, usage: { output: 100, input: 120000, cached: 118000 } });
+  const report = prefillReport(s.steps, summarizeTurn(s, CPT, 3200).prefillMs, "inclusive");
+  assert.equal(report.first?.computedTokens, 2000);
+  assert.equal(report.first?.cachedTokens, 118000);
+  assert.equal(report.first?.tokPerSec, 1250);
+  // Cache throughput is a different physical quantity, so it is reported
+  // beside the prompt rate and never instead of it.
+  assert.equal(report.first?.cacheLoadTokPerSec, 118000 / 1.6);
+});
+
+test("a prompt served wholly from cache claims a cache load, never a prompt rate", () => {
+  let s = startTurn();
+  s = reduceMeter(s, { t: "text", at: 1200, key: "m1", text: "a".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 2400, usage: { output: 100, input: 0, cached: 120000 } });
+  const report = prefillReport(s.steps, summarizeTurn(s, CPT, 2400).prefillMs, "auto");
+  assert.equal(report.first?.verdict, "cache-only");
+  assert.equal(report.first?.tokPerSec, null);
+  assert.equal(report.first?.cacheLoadTokPerSec, 120000 / 1.2);
+});
+
+test("a turn whose calls report no prompt tokens keeps prefill a duration", () => {
+  let s = startTurn();
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 2000, usage: { output: 100 } });
+  const report = prefillReport(s.steps, summarizeTurn(s, CPT, 2000).prefillMs, "auto");
+  assert.equal(report.first?.verdict, "no-prompt-tokens");
+  assert.equal(report.first?.tokPerSec, null);
+  assert.equal(report.first?.cacheLoadTokPerSec, null);
+});
+
+test("a window refuses a prompt rate it cannot carry", () => {
+  assert.equal(prefillWindow(80, 5000, 0).verdict, "too-short");
+  assert.equal(prefillWindow(1000, MIN_PREFILL_TOKENS - 1, 0).verdict, "too-small");
+  assert.equal(prefillWindow(1000, 5000000, 0, 200000).verdict, "over-cap");
+  assert.equal(prefillWindow(1000, 0, 0).verdict, "no-prompt-tokens");
+  assert.equal(prefillWindow(1000, 4000, 4000).verdict, "cache-only");
+  // The thresholds are inclusive: exactly enough of both still makes a rate.
+  assert.equal(prefillWindow(MIN_PREFILL_WINDOW_MS, MIN_PREFILL_TOKENS, 0).tokPerSec, 2000);
+  // Too short for a prompt rate is too short for a cache rate as well.
+  assert.equal(prefillWindow(20, 4000, 4000).cacheLoadTokPerSec, null);
+});
+
+test("later calls pool by tokens, and a window without a rate stays out of it", () => {
+  let s = startTurn();
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 2100, usage: { output: 100, input: 4000 } });
+  // Step 2 waits 2 s (whatever ran in it is the meter's business, not the
+  // model's), then reads 6k tokens. Prompt counters are cumulative, so every
+  // value below is the previous one plus what the call added.
+  s = reduceMeter(s, { t: "text", at: 4100, key: "m2", text: "b".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 5100, usage: { output: 200, input: 10000 } });
+  // Step 3 waits 1 s and reads 1k: a rate of its own.
+  s = reduceMeter(s, { t: "text", at: 6100, key: "m3", text: "c".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 7100, usage: { output: 250, input: 11000 } });
+  // Step 4 waits 400 ms over 200 new tokens: that is the queue, not a model.
+  s = reduceMeter(s, { t: "text", at: 7500, key: "m4", text: "d".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 8500, usage: { output: 300, input: 11200 } });
+
+  const report = prefillReport(s.steps, summarizeTurn(s, CPT, 8500).prefillMs, "auto");
+  assert.equal(report.calls.length, 3);
+  assert.deepEqual(
+    report.calls.map((window) => window.verdict),
+    ["ok", "ok", "too-small"],
+  );
+  assert.equal(report.samples, 2);
+  // Pooled, not averaged: a mean of the two rates would read 2000 tok/s and
+  // let the 1 s window speak as loudly as the 2 s one.
+  assert.ok(Math.abs((report.pooledTokPerSec ?? 0) - 7000 / 3) < 0.01);
+});
+
+test("a turn discovered mid-flight reports no first window but keeps its later ones", () => {
+  let s = startTurn();
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 2000, usage: { output: 100, input: 4000 } });
+  s = reduceMeter(s, { t: "text", at: 4000, key: "m2", text: "b".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 5000, usage: { output: 200, input: 10000 } });
+  // `summarizeTurn` withholds TTFT for a partly observed turn, and the report
+  // may not invent one; the gap between two watched calls is still a window.
+  const report = prefillReport(s.steps, null, "auto");
+  assert.equal(report.first, null);
+  assert.equal(report.calls.length, 1);
+  assert.equal(report.calls[0].windowMs, 2000);
+  assert.equal(report.pooledTokPerSec, 3000);
+});
+test("a window shared by several model calls claims no prompt rate", () => {
+  // One usage payload closing the text of two calls: its prompt contains work
+  // the model read after the window's first token, so dividing it by that
+  // window measures nothing. Diagnostics already show this as `grouped`.
+  let s = startTurn();
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(40) });
+  s = reduceMeter(s, { t: "text", at: 1500, key: "m2", text: "b".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 2000, usage: { output: 100, input: 4000 } });
+  assert.equal(s.steps[0].messages, 2);
+  const report = prefillReport(s.steps, summarizeTurn(s, CPT, 2000).prefillMs, "auto");
+  assert.equal(report.first?.verdict, "several-calls");
+  assert.equal(report.first?.tokPerSec, null);
+  assert.equal(report.first?.cacheLoadTokPerSec, null);
+});
+
+test("a payload that closed no step leaves every window unnameable", () => {
+  // A call that streamed no text: its payload accounts counters without opening
+  // a step, so the turn has one more payload than windows and the pairing of
+  // tokens with time no longer names a call.
+  let s = startTurn();
+  s = reduceMeter(s, { t: "usage", at: 500, usage: { output: 0, input: 500 } });
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 4000, usage: { output: 100, input: 4000 } });
+  assert.equal(s.steps.length, 1);
+  assert.equal(s.steps[0].payloads, 2);
+  const report = prefillReport(s.steps, summarizeTurn(s, CPT, 4000).prefillMs, "auto");
+  assert.equal(report.first?.verdict, "unmatched-payload");
+  assert.equal(report.first?.tokPerSec, null);
+});
+
+test("a turn that disproves the configured cache shape claims no prompt rate", () => {
+  let s = startTurn();
+  s = reduceMeter(s, { t: "text", at: 1000, key: "m1", text: "a".repeat(40) });
+  s = reduceMeter(s, { t: "usage", at: 2600, usage: { output: 100, input: 4000, cached: 9000 } });
+  // Cache reads above the prompt can only mean separate counters; insisting on
+  // the folded shape decides the numerator of a number, so no number is given.
+  assert.equal(turnReportsSeparateCache(s.steps), true);
+  const forced = prefillReport(s.steps, summarizeTurn(s, CPT, 2600).prefillMs, "inclusive");
+  assert.equal(forced.first?.verdict, "cache-shape");
+  assert.equal(forced.first?.tokPerSec, null);
+  const inferred = prefillReport(s.steps, summarizeTurn(s, CPT, 2600).prefillMs, "auto");
+  assert.equal(inferred.first?.verdict, "ok");
+});
+
+test("a cache that carried a sliver of the prompt is not a cache load", () => {
+  // 2k of 120k served warm inside a long window: the row would advertise a
+  // memory figure that is really the arithmetic of that window's queue.
+  const window = prefillWindow(2000, 120000, 2000);
+  assert.equal(window.verdict, "ok");
+  assert.equal(window.cacheLoadTokPerSec, null);
+  // The other way round the cache did the work, and says so.
+  assert.notEqual(prefillWindow(2000, 120000, 118000).cacheLoadTokPerSec, null);
 });

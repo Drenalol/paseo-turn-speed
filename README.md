@@ -4,8 +4,9 @@ A composer pill per agent that shows how fast the model is actually decoding:
 `⚡ 138 tok/s` while a turn runs, `⏸ 43 tok/s` while it waits for your answer or
 for a tool to return, `12.4 tok/s · 2 sub` while subagents do the heavy lifting,
 and the final rate once the turn ends — with a popover breakdown
-(prefill/TTFT, in/out tokens, prompt cache hit rate, steps, tool time, user
-wait, per-subagent rates, context occupancy). Numbers measured from real provider usage are exact; before
+(prefill/TTFT, prompt processing tok/s as a beta option, in/out tokens, prompt
+cache hit rate, steps, tool time, user wait, per-subagent rates, context
+occupancy). Numbers measured from real provider usage are exact; before
 the first usage event they are character estimates marked with `≈`. For
 reasoning models whose provider subtracts thinking from the reported output
 (measured on OpenCode + local models via oMLX), the thinking tokens are
@@ -112,8 +113,30 @@ provider config) — it feeds the `context 34k / 131k` line in the popover.
 
 ## How the numbers are computed
 
-- **TTFT / prefill** — from turn start to the first streamed character. Reported
-  separately, never mixed into tok/s.
+- **TTFT / prefill** — from turn start to the first streamed character. Always a
+  duration; the only number derived from it is the beta prompt rate below.
+- **prompt processing tok/s (beta)** — off by default, and off is the honest
+  default: Paseo reports no prefill timing of its own (`AgentUsage` is six
+  counters and its schema strips whatever a provider adds), so every window here
+  is this plugin's own clock and its denominator also holds queueing and network
+  — prompt throughput on a local server, a floor on a hosted one, which is what
+  the popover says under the rows. The rate divides only the tokens the model had
+  to compute, `prompt − cache reads`, and that numerator depends on the counter
+  shape the plugin infers: a turn whose own numbers disprove the configured shape
+  gets no rate at all, and cache writes stay out of it because Paseo reports
+  none. A window refuses the number rather than printing a divisible one: under
+  150 ms has no rate resolution, under 300 computed tokens measures the queue,
+  above the prompt cap the prompt was misread, and a window that is not exactly
+  one model call reading one prompt — one usage payload closing several calls, or
+  a payload that closed no step — measures no call. A prompt the cache carried is
+  reported as `cache load` tok/s on its own row, because that is how fast memory
+  or storage handed a prompt back rather than how fast a model reads one; a sliver
+  of warm prefix inside a long wait is not a cache load either. Calls after the
+  first use the meter's parked windows (tools and waits already removed), pooled
+  by tokens rather than averaged. With the option off, the `prefill / TTFT` row
+  is a duration plus what the cache served and prints no prompt rate at all: the
+  rate it used to print divided the whole prompt by TTFT, which read 75k tok/s on
+  a turn whose prompt the cache had already seen.
 - **decode tok/s** — output tokens from usage deltas divided by decode windows
   only: the stretches in which the model was generating. Tool calls, user waits,
   delegation to subagents, thinking pauses longer than 2 s, and the prefill of
@@ -365,6 +388,8 @@ inputs it was handed are what lie.
 | Live smoothing window | 2 s | averaging window of the live tok/s |
 | Manual chars per token | off (auto-calibrated) | override the live character estimate |
 | Implausible rate limit | 400 tok/s | steps implying a faster decode are dropped as misattributed usage; no pill ever shows a rate above the limit |
+| Prompt processing speed (beta) | off | prompt tok/s over the tokens the model had to compute, a `cache load` tok/s row when the cache carried the prompt, and a rate pooled over the turn's later calls — all floors where queueing is real; off prints no prompt rate anywhere |
+| Implausible prompt rate limit | 200 000 tok/s | prompt windows implying a faster rate are refused a number — a warm cache is legitimately read far above any decode rate |
 | Diagnostics | off | keep the raw usage payloads of the last 80 updates and audit the turn against them (see [Diagnostics](#diagnostics)) |
 
 ## Development
@@ -415,6 +440,13 @@ check:client` runs the real Hermes syntax check too.
   `cachedInputTokens` the popover hides the row, and providers that report a
   `cached` counter with a different meaning (some sum cache writes into it)
   will read higher than the true hit rate.
+- No provider reports a prefill duration and nothing of the sort reaches a
+  plugin: `AgentUsage` is six counters whose schema drops unknown keys, so
+  every prompt-processing number is inferred — exact tokens over a window this
+  plugin timed, which also holds queueing and network. An upstream
+  `promptEvalMs` or `firstTokenAt` would turn the beta into a measurement;
+  until then the option ships off, and the popover says which of its numbers is
+  a floor.
 - Cache **writes** are not reported by Paseo's usage payload at all, so a turn
   that rebuilds an Anthropic TTL cache reads as a higher hit rate than it
   really was: the denominator is missing those tokens. See

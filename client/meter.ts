@@ -61,6 +61,19 @@ export const DEFAULT_MAX_TOK_PER_SEC = 400;
  * Real streamed steps decode over hundreds of milliseconds, so the floor only
  * ever catches deltas that never had a window of their own. */
 export const MIN_MEASURABLE_WINDOW_MS = 100;
+/** Prompt processing needs a longer window than decode to mean anything: the
+ * stretch is measured between two events, so anything under ~150 ms is the
+ * delivery gap, not a model reading a prompt. */
+export const MIN_PREFILL_WINDOW_MS = 150;
+/** A window with fewer prompt tokens than this computes nothing worth timing:
+ * 200 new tokens over 400 ms prints 500 tok/s of network and scheduling, which
+ * is a fact about the queue and not about the GPU. Below it the window is
+ * refused a rate even though its numbers divide cleanly. */
+export const MIN_PREFILL_TOKENS = 300;
+/** Prompt rates above this measure a misread prompt or a warm cache being
+ * charged as computation. Prompt processing is an order of magnitude faster
+ * than decode, so this is deliberately far above DEFAULT_MAX_TOK_PER_SEC. */
+export const DEFAULT_MAX_PREFILL_TOK_PER_SEC = 200000;
 /** Message keys remembered across turns, so a snapshot of an older message
  * arriving late is recognised as "no growth" instead of a fresh text flood. */
 const MAX_TEXT_KEYS = 32;
@@ -137,6 +150,13 @@ export interface StepRecord {
   thinkingLateChars: number;
   /** Prompt tokens this call wrote into the cache; 0 when unreported. */
   cacheWriteTokens: number;
+  /**
+   * Accounted usage payloads of this turn when the step closed, this one
+   * included. A number above the step's position means a payload closed no
+   * step: there was a call whose text this plugin never saw, so its prompt and
+   * its wait belong to no window this meter can name.
+   */
+  payloads: number;
   /** Prefill/TTFT measured on the first step only, else 0. */
   prefillMs: number;
   /** Distinct assistant message ids whose text streamed inside this window.
@@ -271,6 +291,13 @@ export interface MeterState {
   stepMessages: readonly string[];
   /** Accounted usage payloads since attach, absorbed ones included. */
   usageEvents: number;
+  /**
+   * How many payloads had been accounted for when this turn opened. The
+   * difference against `usageEvents` tells a step whether every payload of its
+   * turn closed a step, and that is the only condition under which a prompt
+   * window may be called one model call's.
+   */
+  turnUsageBase: number;
   /** The last payload accounted for, verbatim (see `UsageEvent`). */
   lastUsageEvent: UsageEvent | null;
   /** Real work whose window had no rate resolution (`too-short`): it stays in
@@ -390,6 +417,7 @@ export function initialMeterState(): MeterState {
     totalReasoningChars: 0,
     stepMessages: [],
     usageEvents: 0,
+    turnUsageBase: 0,
     lastUsageEvent: null,
     unattributedTokens: 0,
     implausibleTokens: 0,
@@ -784,6 +812,7 @@ function applyUsage(
     thinkingChars: state.liveReasoningChars,
     thinkingLateChars: reasoningLate ? state.liveReasoningChars : 0,
     cacheWriteTokens: prompt.cacheWrite,
+    payloads: state.usageEvents + 1 - state.turnUsageBase,
     prefillMs,
     messages: state.stepMessages.length,
   };
@@ -945,6 +974,7 @@ export function reduceMeter(state: MeterState, action: MeterAction): MeterState 
         textLens: state.textLens,
         textTails: state.textTails,
         usageEvents: state.usageEvents,
+        turnUsageBase: state.usageEvents,
         usageSeen: state.usageSeen,
         prevUsageOut: state.prevUsageOut,
         prevUsageIn: state.prevUsageIn,
@@ -1029,6 +1059,7 @@ export function reduceMeter(state: MeterState, action: MeterAction): MeterState 
         textLens: state.textLens,
         textTails: state.textTails,
         usageEvents: state.usageEvents,
+        turnUsageBase: state.usageEvents,
         usageSeen: state.usageSeen,
         prevUsageOut: state.prevUsageOut,
         prevUsageIn: state.prevUsageIn,
@@ -1218,6 +1249,195 @@ export function cacheStats(
   };
 }
 
+/**
+ * What one prompt-processing window can honestly claim as its rate.
+ *
+ * Everything but `ok` refuses a number rather than printing a divisible one:
+ * the window is a gap between two events, so most of what it can measure is
+ * queueing, cache loading or delivery latency, none of which is a model
+ * computing a prompt. The structural refusals come first: when a window does
+ * not belong to exactly one model call, its own tokens and its own duration
+ * are not two descriptions of the same stretch, and dividing one by the other
+ * produces a number about nothing.
+ */
+export type PrefillVerdict =
+  /** Prompt tokens were computed inside the window: the rate is prompt processing. */
+  | "ok"
+  /** The cache served the whole prompt: only its load speed is observable here. */
+  | "cache-only"
+  /** The call reported no prompt tokens: the window stays a duration. */
+  | "no-prompt-tokens"
+  /** Shorter than a rate can resolve. */
+  | "too-short"
+  /** Too few new tokens for the window to be about the model rather than the queue. */
+  | "too-small"
+  /** Faster than prompt processing on this hardware: a misread prompt, not a speed. */
+  | "over-cap"
+  /** Several model calls shared this stretch: the payload that closed it
+   * reported the text of more than one, so most of its prompt was read after
+   * the window's first token, not before it. */
+  | "several-calls"
+  /** A payload of this turn closed no step, so a call ran whose text this
+   * plugin never saw: neither side of this window names a call. */
+  | "unmatched-payload"
+  /** The turn contradicts the configured cache-counter shape. Whether the
+   * prompt counter already contains the cache reads decides the numerator, so
+   * with a contradicted shape there is no numerator to divide. */
+  | "cache-shape";
+
+export interface PrefillWindow {
+  /** The stretch this window measured, in wall milliseconds. */
+  windowMs: number;
+  /** Prompt tokens the model had to compute: prompt minus cache reads. These
+   * are the only tokens a prompt rate may be divided by. */
+  computedTokens: number;
+  /** Prompt tokens the cache served during the same stretch. */
+  cachedTokens: number;
+  /** `computedTokens` over `windowMs`; set only for an `ok` verdict. */
+  tokPerSec: number | null;
+  /** `cachedTokens` over `windowMs`, and only when the cache genuinely carried
+   * the prompt (`cachedTokens >= computedTokens`). Cache throughput is a
+   * property of memory and storage rather than of the model, so it is reported
+   * beside a prompt rate and never as one. */
+  cacheLoadTokPerSec: number | null;
+  verdict: PrefillVerdict;
+}
+
+/**
+ * One prompt-processing window: the stretch in which a model call was working
+ * through its prompt.
+ *
+ * Paseo reports no provider-side prefill timing — `AgentUsage` is six counters
+ * and its schema strips anything else — so the window is measured here and its
+ * denominator is TTFT: queueing, network and call setup are inside it. Honest
+ * for a local server, where those are milliseconds; a floor on a hosted one,
+ * which is what the popover says under the rows.
+ *
+ * `unusable` carries a structural reason found outside this function. It wins
+ * over everything else and drops the cache figure too: a window that is not
+ * one call's has no pairing of tokens and time to report either way.
+ */
+export function prefillWindow(
+  windowMs: number,
+  promptTokens: number,
+  cachedTokens: number,
+  cap: number = DEFAULT_MAX_PREFILL_TOK_PER_SEC,
+  unusable: PrefillVerdict | null = null,
+): PrefillWindow {
+  const cached = Number.isFinite(cachedTokens) && cachedTokens > 0 ? cachedTokens : 0;
+  const prompt = Number.isFinite(promptTokens) && promptTokens > 0 ? promptTokens : 0;
+  const computed = Math.max(0, prompt - cached);
+  const resolvable = windowMs >= MIN_PREFILL_WINDOW_MS;
+  // Cache load is only worth a row when the cache carried the prompt: a 2%
+  // warm prefix inside a 40 s wait is a fact about that wait's queue, not about
+  // memory bandwidth, and printing it would invent a second rate to argue with.
+  const cacheLoadTokPerSec =
+    resolvable && cached > 0 && cached >= computed ? cached / (windowMs / 1000) : null;
+  const refused = (verdict: PrefillVerdict, load: number | null): PrefillWindow => ({
+    windowMs,
+    computedTokens: computed,
+    cachedTokens: cached,
+    tokPerSec: null,
+    cacheLoadTokPerSec: load,
+    verdict,
+  });
+  if (unusable !== null) return refused(unusable, null);
+  if (prompt <= 0) return refused("no-prompt-tokens", null);
+  if (!resolvable) return refused("too-short", null);
+  if (computed <= 0) return refused("cache-only", cacheLoadTokPerSec);
+  if (computed < MIN_PREFILL_TOKENS) return refused("too-small", null);
+  const rate = computed / (windowMs / 1000);
+  if (rate > cap) return refused("over-cap", null);
+  return {
+    windowMs,
+    computedTokens: computed,
+    cachedTokens: cached,
+    tokPerSec: rate,
+    cacheLoadTokPerSec,
+    verdict: "ok",
+  };
+}
+
+export interface PrefillReport {
+  /** The turn's first model call: the only window whose whole denominator is
+   * prompt processing, since nothing ran before it. Null while no closed call
+   * has a prompt to read yet, or the turn was not observed from its start
+   * (`summarizeTurn` withholds `prefillMs` for those). */
+  first: PrefillWindow | null;
+  /** One window per closed step after the first, in turn order. Their
+   * denominator also holds queueing: the meter took the tool and wait
+   * intervals out, the network it cannot see stayed in. */
+  calls: PrefillWindow[];
+  /** Prompt tokens per second pooled over the call windows that claimed a
+   * rate. Pooled rather than averaged, so a short call cannot outweigh a long
+   * one the way a mean of rates would. */
+  pooledTokPerSec: number | null;
+  /** How many call windows fed `pooledTokPerSec`. */
+  samples: number;
+}
+
+/**
+ * The turn's prompt-processing windows, from the closed steps and the turn's
+ * own TTFT.
+ *
+ * Reads only: nothing here can change a rate, and no stored state is touched,
+ * so the beta numbers cost nothing while the option is off.
+ */
+export function prefillReport(
+  steps: readonly StepRecord[],
+  firstWindowMs: number | null,
+  cacheCounting: CacheCountingMode = "auto",
+  cap: number = DEFAULT_MAX_PREFILL_TOK_PER_SEC,
+): PrefillReport {
+  // The same decision the cache hit rate makes, and for the same reason: a
+  // prompt counter that already contains the cache reads must not have those
+  // reads counted as computation the model did.
+  const provedSeparate = turnReportsSeparateCache(steps);
+  const mode: CacheCountingMode =
+    cacheCounting === "separate" || (cacheCounting === "auto" && provedSeparate)
+      ? "separate"
+      : "inclusive";
+  // A turn proves disjoint counters but can never prove folded ones, so only
+  // one direction can be contradicted — and that direction decides the
+  // numerator, which is the whole number the rows are about.
+  const shapeProved = cacheCounting === "inclusive" && provedSeparate;
+  const windows = steps.map((step, index) => {
+    const stats = cacheStats(step.inputTokens, step.cachedTokens, mode, step.cacheWriteTokens);
+    const unusable: PrefillVerdict | null = shapeProved
+      ? "cache-shape"
+      : step.messages > 1
+        ? "several-calls"
+        : step.payloads !== index + 1
+          ? "unmatched-payload"
+          : null;
+    // The first call's window is the turn's TTFT; every later call waits
+    // between the previous call's usage and its own first text, which is the
+    // window the meter already parked tools and waits out of.
+    return prefillWindow(
+      index === 0 ? (firstWindowMs ?? 0) : step.waitMs,
+      stats.promptTokens,
+      stats.cachedTokens,
+      cap,
+      unusable,
+    );
+  });
+  const calls = windows.slice(1);
+  let computed = 0;
+  let ms = 0;
+  let samples = 0;
+  for (const window of calls) {
+    if (window.tokPerSec === null) continue;
+    computed += window.computedTokens;
+    ms += window.windowMs;
+    samples += 1;
+  }
+  return {
+    first: windows.length > 0 && firstWindowMs !== null ? windows[0] : null,
+    calls,
+    pooledTokPerSec: samples > 0 && computed > 0 && ms > 0 ? computed / (ms / 1000) : null,
+    samples,
+  };
+}
 export function summarizeTurn(
   state: MeterState,
   charsPerToken: number,
