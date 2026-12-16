@@ -1,6 +1,6 @@
 {
   "name": "paseo-turn-speed",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "description": "Live decode tok/s, prefill and token breakdown for every agent turn",
   "license": "MIT",
   "author": "Bogdan Yanysh <acidlol@live.ru>",
@@ -38,9 +38,9 @@
     "verify": "npm run typecheck && npm test && npm run check:client"
   },
   "devDependencies": {
-    "@getpaseo/client": "0.11.2",
-    "@getpaseo/plugin": "0.11.2",
-    "@getpaseo/protocol": "0.11.2",
+    "@getpaseo/client": "^0.21.5",
+    "@getpaseo/plugin": "^0.21.5",
+    "@getpaseo/protocol": "^0.21.5",
     "@tanstack/react-query": "^5.90.11",
     "@types/node": "^20.9.0",
     "@types/react": "~19.2.0",

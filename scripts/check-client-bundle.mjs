@@ -63,6 +63,17 @@ for (const [pattern, message] of patterns) {
   }
 }
 
+// Paseo 0.21 hands a popover a raw box: no inset, no gap, and a height it
+// clips at. The turn breakdown is taller than that box, so its body needs the
+// host's scroll kit; drop it and every row under the fold is clipped away with
+// no other check here to notice (client/layout.ts). This bundle names
+// ScrollView nowhere but that body, so the name itself is the guard.
+for (const [pattern, message] of [
+  [/\.\s*ScrollView\b/, "popover body no longer renders the host ScrollView from @getpaseo/plugin/client/ui"],
+]) {
+  if (!pattern.test(bundle)) problems.push(message);
+}
+
 let hermesNote = "skipped (no hermes binary; set HERMES_BIN to run it)";
 const isHermesVm = (candidate) => {
   try {

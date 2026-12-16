@@ -34,7 +34,9 @@ Desktop — the composer pill while a turn decodes, and the paused variant
 <img src="images/desktop-pill-live.png" alt="Live pill: 74.4 tok/s" width="200"> <img src="images/desktop-pill-waiting.png" alt="Waiting pill: 43.6 tok/s" width="200">
 
 The popover behind the pill — decode and whole-turn rates, prefill/TTFT,
-token totals, steps, tool time and context occupancy:
+token totals, steps, tool time and context occupancy. A plugin popover gets a
+box 440 points tall and no scrolling from the host, so everything under the
+headline rate scrolls:
 
 <img src="images/desktop-popover.png" alt="Turn breakdown popover" width="420">
 
@@ -71,7 +73,11 @@ usually the higher number.
 
 ## Requirements
 
-- Paseo **0.11.0+** (daemon and app).
+- Paseo **0.21.0+** (daemon and app). A 0.21 host hands a plugin popover a raw
+  bounded canvas ([getpaseo/paseo#12088](https://github.com/getpaseo/paseo/pull/12088)),
+  which is what this plugin's inset and its scrolling body are written against;
+  on an older host both would double the inset the host still adds and nest
+  inside its scroll wrapper, so 1.5.0 is the last release that installs below 0.21.
 - Node.js with npm on the daemon host (for the one-time `npm install` here; Paseo itself
   needs no npm to run the plugin).
 

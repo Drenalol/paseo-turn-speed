@@ -28,7 +28,7 @@ timing, so its rate divides only the tokens the model had to compute over a
 window this plugin timed — a floor wherever queueing is real — and it refuses the
 number for a window that measured a queue or a cache load, or that is not exactly
 one model call reading one prompt. With the option off, the prefill row prints no
-prompt rate at all. Requires Paseo 0.11 or later;
+prompt rate at all. Requires Paseo 0.21 or later;
 see the README for installing from GitHub or npm.
 Turns are observed live; history from before a plugin reload is not
 reconstructed. Subagents keep their own pills, but the parent also knows about

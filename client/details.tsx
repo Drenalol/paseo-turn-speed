@@ -3,6 +3,7 @@ import { useEffect, useMemo, useReducer, useSyncExternalStore } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { PluginButtonContentProps } from "@getpaseo/plugin/client";
 import { useSettings } from "@getpaseo/plugin/client";
+import { ScrollView } from "@getpaseo/plugin/client/ui";
 import {
   approx,
   fmtDuration,
@@ -12,6 +13,7 @@ import {
   fmtTokens,
   prefillVerdictText,
 } from "./format";
+import { popoverSurface } from "./layout";
 import { prefillReport } from "./meter";
 import type { AgentSpeedStore } from "./store";
 import { EMPTY_TEAM, type TeamView } from "./team";
@@ -27,8 +29,21 @@ import { preferences, type Preferences } from "../shared/preferences";
 type Styles = ReturnType<typeof buildStyles>;
 
 function buildStyles(theme: PluginButtonContentProps["theme"], compact: boolean) {
+  const surface = popoverSurface(compact);
   return {
-    wrap: { gap: compact ? 6 : 8, padding: 2, minWidth: compact ? 220 : 280 },
+    // Paseo hands a popover a raw box: no inset, no gap, no scroll wrapper,
+    // and a height it clips at (see client/layout.ts). So the root owns the
+    // inset and owns the scroll, and only the header stays pinned above it:
+    // the rate is what opening the pill was for, the rest is the breakdown.
+    wrap: {
+      flex: 1 as const,
+      minHeight: 0,
+      gap: surface.gap,
+      padding: surface.padding,
+      minWidth: surface.minWidth,
+    },
+    scroll: { flex: 1 as const },
+    scrollBody: { gap: surface.gap },
     header: {
       flexDirection: "row" as const,
       justifyContent: "space-between" as const,
@@ -226,217 +241,221 @@ export function makeSpeedDetails(
             </View>
           </View>
         ) : null}
-        {running && live !== null ? (
-          <Row styles={styles} label={`live (${prefs.liveWindowSec}s)`} value={fmtTokPerSec(live, summary.approx)} />
-        ) : null}
-        {summary.tokPerSecTurn !== null ? (
-          <Row
-            styles={styles}
-            label="whole turn"
-            value={fmtTokPerSec(summary.tokPerSecTurn, summary.approx)}
-          />
-        ) : null}
-        {summary.prefillMs !== null ? (
-          <Row
-            styles={styles}
-            label={prefs.promptSpeed ? "prefill / TTFT \u03b2" : "prefill / TTFT"}
-            value={prefillValue ?? "\u2014"}
-          />
-        ) : null}
-        {cacheLoad !== null ? (
-          <Row
-            styles={styles}
-            label={"cache load \u03b2"}
-            value={`${fmtPromptTokPerSec(cacheLoad.cacheLoadTokPerSec, prefs.tokenFormat)} \u00b7 ${fmtTokens(
-              cacheLoad.cachedTokens,
-              prefs.tokenFormat,
-            )} tok`}
-          />
-        ) : null}
-        {pooled !== null ? (
-          <Row
-            styles={styles}
-            label={"prompt tok/s \u03b2"}
-            value={`${fmtPromptTokPerSec(pooled.pooledTokPerSec, prefs.tokenFormat)} over ${
-              pooled.samples
-            } window${pooled.samples === 1 ? "" : "s"}`}
-          />
-        ) : null}
-        {showPrefillHint ? (
-          <Text style={styles.label}>
-            prompt and cache rates share their window with queueing: on a hosted provider both
-            are floors
-          </Text>
-        ) : null}
-        {prefill?.shapeAssumed ? (
-          // The one assumption the numerator rests on. A turn proves disjoint
-          // counters and can never prove folded ones, so where the cache carried
-          // the prompt this row divides the smaller of two possible numerators.
-          <Text style={styles.label}>
-            prompt rate assumes the prompt counter already holds the cache reads: separate
-            counters would make it a floor
-          </Text>
-        ) : null}
-        <Row
-          styles={styles}
-          label="tokens"
-          value={`in ${fmtTokens(summary.inputTokens, prefs.tokenFormat)} · out ${approx(
-            fmtTokens(summary.estTokens, prefs.tokenFormat),
-            summary.approx,
-          )}`}
-        />
-        {summary.thinkingTokens >= 10 ? (
-          <Row
-            styles={styles}
-            label={"thinking \u2248"}
-            value={`${approx(fmtTokens(summary.thinkingTokens, prefs.tokenFormat), true)} tok (not in reported out)`}
-          />
-        ) : null}
-        {summary.cacheHitRate !== null ? (
-          <Row
-            styles={styles}
-            label="cache hit"
-            value={`${fmtPercent(summary.cacheHitRate)} · cached ${fmtTokens(
-              summary.cachedTokens,
-              prefs.tokenFormat,
-            )} / ${fmtTokens(summary.promptTokens, prefs.tokenFormat)}`}
-          />
-        ) : null}
-        {state.ctxUsed !== null && state.ctxMax !== null ? (
-          <Row
-            styles={styles}
-            label="context"
-            value={`${fmtTokens(state.ctxUsed, prefs.tokenFormat)} / ${fmtTokens(state.ctxMax, prefs.tokenFormat)}`}
-          />
-        ) : null}
-        <Row
-          styles={styles}
-          label="steps"
-          value={`${summary.steps}${summary.waitMs > 0 ? ` \u00b7 gaps ${fmtDuration(summary.waitMs)}` : ""}`}
-        />
-        {summary.toolMs > 0 || summary.tooling ? (
-          <Row
-            styles={styles}
-            label={summary.tooling ? "in a tool" : "tool time"}
-            value={fmtDuration(summary.toolMs)}
-          />
-        ) : null}
-        {summary.userWaitMs > 0 || summary.waiting ? (
-          <Row
-            styles={styles}
-            label={summary.waiting ? "waiting for you" : "user wait"}
-            value={fmtDuration(summary.userWaitMs)}
-          />
-        ) : null}
-        {team.members.length > 0 || summary.delegated || summary.delegatedMs > 0 ? (
-          <Row
-            styles={styles}
-            label={summary.delegated ? "subagents" : "delegated"}
-            value={
-              team.running > 0
-                ? `${team.running} running \u00b7 ${fmtDuration(summary.delegatedMs)}`
-                : fmtDuration(summary.delegatedMs)
-            }
-          />
-        ) : null}
-        {team.members.slice(0, 5).map((member) => (
-          <Row
-            key={member.id}
-            styles={styles}
-            label={member.title ?? member.id.slice(0, 8)}
-            value={`${member.running ? fmtTokPerSec(member.liveTokPerSec, member.approx) : "\u2713"} \u00b7 ${approx(
-              fmtTokens(member.estTokens, prefs.tokenFormat),
-              member.approx,
-            )} tok`}
-          />
-        ))}
-        {team.running > 0 && (team.liveTokPerSec !== null || team.estTokens > 0) ? (
-          <Row
-            styles={styles}
-            label="team"
-            value={`${fmtTokPerSec(team.liveTokPerSec, team.approx)} \u00b7 ${approx(
-              fmtTokens(team.estTokens, prefs.tokenFormat),
-              team.approx,
-            )} tok`}
-          />
-        ) : null}
-        {summary.totalMs !== null ? (
-          <Row styles={styles} label="turn time" value={fmtDuration(summary.totalMs)} />
-        ) : null}
-        {summary.partial && summary.observedMs !== null && summary.totalMs !== null ? (
-          <Row
-            styles={styles}
-            label="observed"
-            value={`${fmtDuration(summary.observedMs)} of ${fmtDuration(summary.totalMs)}`}
-          />
-        ) : null}
-        <Row styles={styles} label="calibration" value={`${cpt.toFixed(1)} chars/tok`} />
-        {summary.partial ? (
-          <Text style={styles.hint}>
-            Discovered while it was running: steps, tokens and cache cover the observed stretch
-            only, so no whole-turn rate is claimed.
-          </Text>
-        ) : null}
-        {noUsage ? (
-          <Text style={styles.hint}>
-            {store.everSawUsage
-              ? "\u2248 estimated from characters: the current model call reports its usage when it finishes."
-              : "\u2248 estimated from characters: no usage events from the provider. For exact tokens enable options.includeUsage: true for this model."}
-          </Text>
-        ) : null}
-        {audit ? (
-          <View style={{ gap: 3 }}>
+        <ScrollView style={styles.scroll}>
+          <View style={styles.scrollBody}>
+          {running && live !== null ? (
+            <Row styles={styles} label={`live (${prefs.liveWindowSec}s)`} value={fmtTokPerSec(live, summary.approx)} />
+          ) : null}
+          {summary.tokPerSecTurn !== null ? (
             <Row
               styles={styles}
-              label="usage payloads"
-              value={`${audit.events} · ${audit.stepEvents} windows${
-                audit.seededEvents ? ` · ${audit.seededEvents} baseline` : ""
-              }${audit.restartedEvents ? ` · ${audit.restartedEvents} reset` : ""}`}
+              label="whole turn"
+              value={fmtTokPerSec(summary.tokPerSecTurn, summary.approx)}
             />
+          ) : null}
+          {summary.prefillMs !== null ? (
             <Row
               styles={styles}
-              label="calls behind steps"
-              value={`${audit.calls}${audit.callsOpen ? ` (+${audit.callsOpen} open)` : ""}${
-                audit.aggregatedSteps ? ` · ${audit.aggregatedSteps} grouped` : ""
-              }`}
+              label={prefs.promptSpeed ? "prefill / TTFT \u03b2" : "prefill / TTFT"}
+              value={prefillValue ?? "\u2014"}
             />
-            {audit.maxStepPrompt > 0 ? (
+          ) : null}
+          {cacheLoad !== null ? (
+            <Row
+              styles={styles}
+              label={"cache load \u03b2"}
+              value={`${fmtPromptTokPerSec(cacheLoad.cacheLoadTokPerSec, prefs.tokenFormat)} \u00b7 ${fmtTokens(
+                cacheLoad.cachedTokens,
+                prefs.tokenFormat,
+              )} tok`}
+            />
+          ) : null}
+          {pooled !== null ? (
+            <Row
+              styles={styles}
+              label={"prompt tok/s \u03b2"}
+              value={`${fmtPromptTokPerSec(pooled.pooledTokPerSec, prefs.tokenFormat)} over ${
+                pooled.samples
+              } window${pooled.samples === 1 ? "" : "s"}`}
+            />
+          ) : null}
+          {showPrefillHint ? (
+            <Text style={styles.label}>
+              prompt and cache rates share their window with queueing: on a hosted provider both
+              are floors
+            </Text>
+          ) : null}
+          {prefill?.shapeAssumed ? (
+            // The one assumption the numerator rests on. A turn proves disjoint
+            // counters and can never prove folded ones, so where the cache carried
+            // the prompt this row divides the smaller of two possible numerators.
+            <Text style={styles.label}>
+              prompt rate assumes the prompt counter already holds the cache reads: separate
+              counters would make it a floor
+            </Text>
+          ) : null}
+          <Row
+            styles={styles}
+            label="tokens"
+            value={`in ${fmtTokens(summary.inputTokens, prefs.tokenFormat)} · out ${approx(
+              fmtTokens(summary.estTokens, prefs.tokenFormat),
+              summary.approx,
+            )}`}
+          />
+          {summary.thinkingTokens >= 10 ? (
+            <Row
+              styles={styles}
+              label={"thinking \u2248"}
+              value={`${approx(fmtTokens(summary.thinkingTokens, prefs.tokenFormat), true)} tok (not in reported out)`}
+            />
+          ) : null}
+          {summary.cacheHitRate !== null ? (
+            <Row
+              styles={styles}
+              label="cache hit"
+              value={`${fmtPercent(summary.cacheHitRate)} · cached ${fmtTokens(
+                summary.cachedTokens,
+                prefs.tokenFormat,
+              )} / ${fmtTokens(summary.promptTokens, prefs.tokenFormat)}`}
+            />
+          ) : null}
+          {state.ctxUsed !== null && state.ctxMax !== null ? (
+            <Row
+              styles={styles}
+              label="context"
+              value={`${fmtTokens(state.ctxUsed, prefs.tokenFormat)} / ${fmtTokens(state.ctxMax, prefs.tokenFormat)}`}
+            />
+          ) : null}
+          <Row
+            styles={styles}
+            label="steps"
+            value={`${summary.steps}${summary.waitMs > 0 ? ` \u00b7 gaps ${fmtDuration(summary.waitMs)}` : ""}`}
+          />
+          {summary.toolMs > 0 || summary.tooling ? (
+            <Row
+              styles={styles}
+              label={summary.tooling ? "in a tool" : "tool time"}
+              value={fmtDuration(summary.toolMs)}
+            />
+          ) : null}
+          {summary.userWaitMs > 0 || summary.waiting ? (
+            <Row
+              styles={styles}
+              label={summary.waiting ? "waiting for you" : "user wait"}
+              value={fmtDuration(summary.userWaitMs)}
+            />
+          ) : null}
+          {team.members.length > 0 || summary.delegated || summary.delegatedMs > 0 ? (
+            <Row
+              styles={styles}
+              label={summary.delegated ? "subagents" : "delegated"}
+              value={
+                team.running > 0
+                  ? `${team.running} running \u00b7 ${fmtDuration(summary.delegatedMs)}`
+                  : fmtDuration(summary.delegatedMs)
+              }
+            />
+          ) : null}
+          {team.members.slice(0, 5).map((member) => (
+            <Row
+              key={member.id}
+              styles={styles}
+              label={member.title ?? member.id.slice(0, 8)}
+              value={`${member.running ? fmtTokPerSec(member.liveTokPerSec, member.approx) : "\u2713"} \u00b7 ${approx(
+                fmtTokens(member.estTokens, prefs.tokenFormat),
+                member.approx,
+              )} tok`}
+            />
+          ))}
+          {team.running > 0 && (team.liveTokPerSec !== null || team.estTokens > 0) ? (
+            <Row
+              styles={styles}
+              label="team"
+              value={`${fmtTokPerSec(team.liveTokPerSec, team.approx)} \u00b7 ${approx(
+                fmtTokens(team.estTokens, prefs.tokenFormat),
+                team.approx,
+              )} tok`}
+            />
+          ) : null}
+          {summary.totalMs !== null ? (
+            <Row styles={styles} label="turn time" value={fmtDuration(summary.totalMs)} />
+          ) : null}
+          {summary.partial && summary.observedMs !== null && summary.totalMs !== null ? (
+            <Row
+              styles={styles}
+              label="observed"
+              value={`${fmtDuration(summary.observedMs)} of ${fmtDuration(summary.totalMs)}`}
+            />
+          ) : null}
+          <Row styles={styles} label="calibration" value={`${cpt.toFixed(1)} chars/tok`} />
+          {summary.partial ? (
+            <Text style={styles.hint}>
+              Discovered while it was running: steps, tokens and cache cover the observed stretch
+              only, so no whole-turn rate is claimed.
+            </Text>
+          ) : null}
+          {noUsage ? (
+            <Text style={styles.hint}>
+              {store.everSawUsage
+                ? "\u2248 estimated from characters: the current model call reports its usage when it finishes."
+                : "\u2248 estimated from characters: no usage events from the provider. For exact tokens enable options.includeUsage: true for this model."}
+            </Text>
+          ) : null}
+          {audit ? (
+            <View style={{ gap: 3 }}>
               <Row
                 styles={styles}
-                label="largest step prompt"
-                value={`${fmtTokens(audit.maxStepPrompt, prefs.tokenFormat)}${
-                  audit.impossiblePrompt > 0 ? " · over context" : ""
-                }${audit.clampedPromptEvents > 0 ? " · claim clamped" : ""}`}
+                label="usage payloads"
+                value={`${audit.events} · ${audit.stepEvents} windows${
+                  audit.seededEvents ? ` · ${audit.seededEvents} baseline` : ""
+                }${audit.restartedEvents ? ` · ${audit.restartedEvents} reset` : ""}`}
               />
-            ) : null}
-            {summary.unattributedTokens + summary.implausibleTokens > 0 ? (
               <Row
                 styles={styles}
-                label="tokens without a window"
-                value={`${fmtTokens(summary.unattributedTokens, prefs.tokenFormat)} unmeasured${
-                  summary.implausibleTokens > 0
-                    ? ` · ${fmtTokens(summary.implausibleTokens, prefs.tokenFormat)} refused`
-                    : ""
+                label="calls behind steps"
+                value={`${audit.calls}${audit.callsOpen ? ` (+${audit.callsOpen} open)` : ""}${
+                  audit.aggregatedSteps ? ` · ${audit.aggregatedSteps} grouped` : ""
                 }`}
               />
-            ) : null}
-            {traceLines ? (
-              <Text style={styles.trace} selectable numberOfLines={10} ellipsizeMode="tail">
-                {traceLines}
-              </Text>
-            ) : null}
-            <Pressable onPress={shareTrace}>
-              <Text style={styles.traceHead}>
-                {`\u21b3 export trace (${trace.length} payloads) to the console`}
-              </Text>
-            </Pressable>
-            {audit.notes.map((note) => (
-              <Text key={note} style={styles.hint}>
-                {`\u26a0 ${note}`}
-              </Text>
-            ))}
+              {audit.maxStepPrompt > 0 ? (
+                <Row
+                  styles={styles}
+                  label="largest step prompt"
+                  value={`${fmtTokens(audit.maxStepPrompt, prefs.tokenFormat)}${
+                    audit.impossiblePrompt > 0 ? " · over context" : ""
+                  }${audit.clampedPromptEvents > 0 ? " · claim clamped" : ""}`}
+                />
+              ) : null}
+              {summary.unattributedTokens + summary.implausibleTokens > 0 ? (
+                <Row
+                  styles={styles}
+                  label="tokens without a window"
+                  value={`${fmtTokens(summary.unattributedTokens, prefs.tokenFormat)} unmeasured${
+                    summary.implausibleTokens > 0
+                      ? ` · ${fmtTokens(summary.implausibleTokens, prefs.tokenFormat)} refused`
+                      : ""
+                  }`}
+                />
+              ) : null}
+              {traceLines ? (
+                <Text style={styles.trace} selectable numberOfLines={10} ellipsizeMode="tail">
+                  {traceLines}
+                </Text>
+              ) : null}
+              <Pressable onPress={shareTrace}>
+                <Text style={styles.traceHead}>
+                  {`\u21b3 export trace (${trace.length} payloads) to the console`}
+                </Text>
+              </Pressable>
+              {audit.notes.map((note) => (
+                <Text key={note} style={styles.hint}>
+                  {`\u26a0 ${note}`}
+                </Text>
+              ))}
+            </View>
+          ) : null}
           </View>
-        ) : null}
+        </ScrollView>
       </View>
     );
   };

@@ -67,8 +67,9 @@ metadata-only change still ships as a release and appears once the bump PR merge
 `paseo-plugin.json` carries `id`, `description`, `icon`, `requirements`. These
 are official listing-metadata fields
 ([icons and screenshots](https://paseo.sh/docs/plugins/publishing#icons-and-screenshots))
-and a manifest declaring them needs Paseo 0.11.0 or later, which is already the
-required version. History: paseo.cafe — the community registry this plugin was
+and a manifest declaring them needs Paseo 0.11.0 or later — the manifest asks
+for 0.21.0 since v1.5.1, for a different reason (the raw popover canvas).
+History: paseo.cafe — the community registry this plugin was
 listed on until it shut down — had a scanner that only allowed the keys `id`,
 `description`, `requirements`, `build`, so the manifest was trimmed to that
 allow-list; nothing trims it now.
@@ -199,6 +200,25 @@ Validation rules the registries enforce (worth keeping either way):
   came back `running` (npm at 1.5.0, git at `db816ac`), the published tarball
   carries the `β` rows and `assets/icon.png`, and the listing stays pinned at 1.4.2
   until the bot's bump PR merges.
+- 2026-12-16 — v1.5.1 (fix, issue #8): on Paseo 0.21 the popover's rows sat on
+  the panel's edge and its right-aligned values clipped. Upstream
+  [#12088](https://github.com/getpaseo/paseo/pull/12088), released in Paseo
+  0.21.0, hands a plugin popover a raw bounded canvas: through 0.20.3 the host
+  wrapped the body in `{ padding: 12, gap: 8 }` and scrolled it, so
+  `padding: 2` was all the inset that survived, and `maxHeight: 440` with no
+  scroll wrapper had already been cutting everything from `calibration` down on
+  any turn with diagnostics or subagents. New `client/layout.ts` owns the inset
+  (12, compact 16), the 8-point row gap the host used to supply, and the
+  settings screen's padding — which no host ever supplied — and the breakdown
+  scrolls under its headline rate. The suggested `backgroundColor` was left
+  out: the host paints the panel and its corners, and a square background of our
+  own would cover them. `requirements.paseo` moves to `>=0.21.0`, because the
+  documented `flex: 1` plus own-scroller pattern is only correct on the raw
+  canvas and an older host would nest it inside another scroller; 1.5.0 is
+  therefore the last release installing below 0.21. Dev SDK 0.11.2 → 0.21.5,
+  typecheck clean with no call site moved. Verified at 167 tests, and
+  `check:client` now fails when a bundle stops rendering the host's
+  `ScrollView`.
 
 ## 1.5.0 — prompt processing tok/s (β), and the instruments that measured it
 
