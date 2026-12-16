@@ -218,7 +218,19 @@ Validation rules the registries enforce (worth keeping either way):
   therefore the last release installing below 0.21. Dev SDK 0.11.2 → 0.21.5,
   typecheck clean with no call site moved. Verified at 167 tests, and
   `check:client` now fails when a bundle stops rendering the host's
-  `ScrollView`.
+  `ScrollView`. Published 2026-12-16 07:00Z; the staged publish resolved 85 s
+  later (`latest` 1.5.0 → 1.5.1, shasum `e956aed7`, 278 kB unpacked). Both npm
+  prompts were required again — `/login/cli/` for the expired session, then a
+  separate `/auth/cli/` for the publish — driven through `expect` with
+  `/usr/local/bin/npm` (11.12.1; the 10.9.8 first in `PATH` still cannot do the
+  passkey flow). The smoke installs are this release's own gate doing its job:
+  on this machine's 0.18.2 daemon both sources now answer `Plugin "turn-speed"
+  requires Paseo >=0.21.0. Your daemon is 0.18.2.`, so the visual check on the
+  raw canvas and fresh `images/desktop-popover.png` / `images/mobile-popover.png`
+  wait for a 0.21.5 host — and the local directory-source install sits at
+  `failed` on 0.18.2 for the same reason, which is the intended answer rather
+  than a broken build. The listing keeps resolving the 1.5.0 icon until the
+  bot's bump PR merges upstream.
 
 ## 1.5.0 — prompt processing tok/s (β), and the instruments that measured it
 
