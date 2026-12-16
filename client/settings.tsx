@@ -11,6 +11,7 @@ import {
   SettingsSelect,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
+import { screenPadding } from "./layout";
 import { preferences, meterState, type Preferences } from "../shared/preferences";
 
 export function makeSettingsScreen(onSaved: () => void): ComponentType<PluginSurfaceProps> {
@@ -24,13 +25,16 @@ export function makeSettingsScreen(onSaved: () => void): ComponentType<PluginSur
     const label = { color: theme.colors.foreground };
     const muted = { color: theme.colors.foregroundMuted, fontSize: 12 };
     const error = { color: theme.colors.statusDanger, fontSize: 12 };
+    // Paseo paints a screen `flex: 1` and nothing else, so every branch of
+    // this screen carries its own inset (client/layout.ts).
+    const pad = { padding: screenPadding(layout.compact) };
 
     if (settings.status === "loading") {
-      return <Text style={muted}>Loading settings…</Text>;
+      return <Text style={[muted, pad]}>Loading settings…</Text>;
     }
     if (settings.status === "error" || settings.status === "invalid") {
       return (
-        <View style={{ gap: 12 }}>
+        <View style={{ gap: 12, ...pad }}>
           <Text style={error}>{settings.error}</Text>
           <SettingsAction
             label="Retry"
@@ -53,7 +57,7 @@ export function makeSettingsScreen(onSaved: () => void): ComponentType<PluginSur
     const manualOn = values.manualCharsPerToken !== null;
 
     return (
-      <View style={{ gap: layout.compact ? 16 : 24 }}>
+      <View style={{ gap: layout.compact ? 16 : 24, ...pad }}>
         <SettingsSection title="Pill">
           <SettingsCard>
             <SettingsSwitch

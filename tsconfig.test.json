@@ -20,6 +20,7 @@
     "client/links.ts",
     "client/lifecycle.ts",
     "client/trace.ts",
+    "client/layout.ts",
     "client/pill.tsx",
     "client/meter.test.ts",
     "client/format.test.ts",
@@ -27,6 +28,7 @@
     "client/links.test.ts",
     "client/lifecycle.test.ts",
     "client/trace.test.ts",
+    "client/layout.test.ts",
     "client/pill.test.ts",
     "client/store.test.ts"
   ]
