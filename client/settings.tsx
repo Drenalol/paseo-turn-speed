@@ -79,7 +79,7 @@ export function makeSettingsScreen(onSaved: () => void): ComponentType<PluginSur
             />
             <SettingsSwitch
               label="Show cache hit rate in the pill"
-              hint="Appends the turn's prompt cache hit rate to the composer pill. The popover always shows it."
+              hint="Appends the turn's prompt cache hit rate to the composer pill as `· 86%` — whole percents, because Paseo caps a plugin pill at 160px of text. The popover always shows the row; the pill drops the badge when the rate leaves no room."
               value={values.showCacheInPill}
               onValueChange={(v) => save({ showCacheInPill: v })}
             />

@@ -1,5 +1,16 @@
-import { approx, fmtDuration, fmtPercent, fmtRate, fmtTokens } from "./format";
+import {
+  approx,
+  fmtDuration,
+  fmtPercent,
+  fmtPercentPill,
+  fmtRate,
+  fmtRatePill,
+  fmtTokens,
+  PILL_LABEL_MAX_PX,
+  pillLabelWidthPx,
+} from "./format";
 import type { AgentSpeedStore } from "./store";
+import type { TurnPhase } from "./meter";
 import type { TeamView } from "./team";
 
 export const PILL_REFRESH_MS = 500;
@@ -72,7 +83,8 @@ export function computePillView(
   const summary = store.summary(now);
   const rate = headlineTokPerSec(store, prefs, now);
   const isApprox = summary.approx;
-  const rateText = rate === null ? "\u2014" : `${approx(fmtRate(rate), isApprox)} tok/s`;
+  const rateText = rate === null ? "\u2014" : `${approx(fmtRatePill(rate), isApprox)} tok/s`;
+  const titleRateText = rate === null ? "\u2014" : `${approx(fmtRate(rate), isApprox)} tok/s`;
   const running = phase === "running";
   const waiting = summary.waiting;
   // A tool call in flight is the other way a turn produces nothing: the rate
@@ -80,20 +92,24 @@ export function computePillView(
   // so instead of looking like a model that slowed down.
   const tooling = summary.tooling;
   const teamRunning = team && phase === "running" && team.running > 0 ? team : null;
-  // The composer track is narrow: the pill carries the decode rate plus the
-  // turn's cache hit rate (when enabled) and the subagent count (when the work
-  // is delegated); turn state (live vs waiting) is shown by the leading icon.
-  // Tokens, prefill and wait time live in the popover; the full picture goes
-  // into the accessible title.
-  const labelParts: string[] = [rateText];
+  // Paseo gives this label 89px and ellipsizes anything longer (PILL_LABEL_MAX_PX),
+  // so the segments are offered in the order the pill gives them up, and one that
+  // cannot be paid for is dropped rather than truncated. The rate always pays: it
+  // is the only reason the pill exists. A state the user did not choose comes
+  // next, then the cache hit rate they opted into, then the two counts Paseo's
+  // own Tasks/Subagents tracks already show beside this pill.
+  const extras: string[] = [];
+  if (phase === "failed") extras.push("failed");
+  if (phase === "canceled") extras.push("canceled");
   if (prefs.showCacheInPill && summary.cacheHitRate !== null) {
-    labelParts.push(`\u00b7 ${fmtPercent(summary.cacheHitRate)} cached`);
+    extras.push(fmtPercentPill(summary.cacheHitRate));
   }
-  if (teamRunning) labelParts.push(`\u00b7 ${teamRunning.running} sub`);
-  if (tooling) labelParts.push("\u00b7 tool");
-  if (phase === "failed") labelParts.push("\u00b7 failed");
-  if (phase === "canceled") labelParts.push("\u00b7 canceled");
-  const titleParts = [`Turn speed ${rateText} decode`];
+  if (tooling) extras.push("tool");
+  if (teamRunning) extras.push(`${teamRunning.running} sub`);
+  // The accessible/hover title is not width-limited: it carries what the label
+  // had to give up, at full precision (so its rate may read 70.0 where the pill
+  // had to print 70).
+  const titleParts = [`Turn speed ${titleRateText} decode`];
   if (waiting) titleParts.push("waiting");
   if (tooling) titleParts.push("tool running");
   if (teamRunning) {
@@ -112,11 +128,51 @@ export function computePillView(
   if (summary.prefillMs !== null) titleParts.push(`TTFT ${fmtDuration(summary.prefillMs)}`);
   if (summary.cacheHitRate !== null) titleParts.push(`cache ${fmtPercent(summary.cacheHitRate)}`);
   return {
-    label: labelParts.join(" "),
-    icon: waiting || tooling ? "Pause" : running ? "Zap" : "Activity",
+    label: fitPillLabel(rateText, extras),
+    icon: pillIcon(phase, running, waiting, tooling),
     visible: true,
     title: titleParts.join(" \u00b7 "),
   };
+}
+
+/** The separators an extra segment will settle for. The spaced one matches the
+ * host's own 8px gap and reads best; the tight one buys back the 6.7px two
+ * spaces cost, which is what makes `·81%` survive a rate like `≈9.9 tok/s`. */
+const PILL_SEPARATORS = [" \u00b7 ", "\u00b7"];
+
+/** Composes the label from the rate and as many extras, in the given priority
+ * order, as fit PILL_LABEL_MAX_PX. Widths come from the pill's own font metrics
+ * (client/format.ts), not from character counts, because at 89px the difference
+ * between `70` and `70.0` is a whole segment. */
+export function fitPillLabel(rateText: string, extras: readonly string[]): string {
+  let label = rateText;
+  let used = pillLabelWidthPx(rateText);
+  for (const extra of extras) {
+    for (const separator of PILL_SEPARATORS) {
+      const segment = `${separator}${extra}`;
+      const width = pillLabelWidthPx(segment);
+      if (used + width > PILL_LABEL_MAX_PX) continue;
+      label += segment;
+      used += width;
+      break;
+    }
+  }
+  return label;
+}
+
+/** The pill's icon carries a state its label may have to give up: Paseo's 89px
+ * holds `failed` only beside a whole two-digit rate — `≈9.9 tok/s` prints wider
+ * than `≈70 tok/s` — and a state must not be lost to arithmetic, only its word. */
+function pillIcon(
+  phase: TurnPhase,
+  running: boolean,
+  waiting: boolean,
+  tooling: boolean,
+): string {
+  if (phase === "failed") return "CircleAlert";
+  if (phase === "canceled") return "CircleSlash";
+  if (waiting || tooling) return "Pause";
+  return running ? "Zap" : "Activity";
 }
 
 export interface PillRegistrationHandle {

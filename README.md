@@ -220,7 +220,8 @@ provider config) — it feeds the `context 34k / 131k` line in the popover.
   `in + cacheWrite + cached` equal to the reported prompt total; a cache-cold
   call judged on its own pulled its cache reads out of the denominator, which is
   the case `client/meter.test.ts` pins (61% printed as 86%). Settings can force
-  either shape. Shown in the popover, and in the pill label when enabled in settings.
+  either shape. Shown in the popover, and as `· 86%` in the pill label when
+  enabled in settings (whole floored percents — see Known limitations).
 
   OpenAI-compatible providers fold cache reads into the prompt counter and
   Anthropic-style ones (Claude, OpenCode) report them on top of it; Settings →
@@ -391,7 +392,7 @@ inputs it was handed are what lie.
 | Show pills for idle agents | off | otherwise pills appear only around observed turns |
 | Speed basis | Live decode | what the pill shows: live estimate, decode-window average, or whole-turn rate |
 | Token format | 1.2k | compact or grouped digits |
-| Cache hit rate in the pill | off | append `· 86% cached` to the pill; the popover always shows the row |
+| Cache hit rate in the pill | off | append `· 86%` to the pill (whole percents, floored); the popover always shows the row |
 | Cache read accounting | Auto | whether the provider reports cache reads inside or on top of the prompt counter |
 | Live smoothing window | 2 s | averaging window of the live tok/s |
 | Manual chars per token | off (auto-calibrated) | override the live character estimate |
@@ -421,6 +422,21 @@ check:client` runs the real Hermes syntax check too.
 
 ## Known limitations
 
+- **The pill has 89 px of text and chooses what to spend them on.** Paseo caps a
+  plugin's composer pill at `maxWidth: 160`; the border, padding, icon and
+  popover chevron take 70.4 px of that, and a label asking for more is not
+  shortened but ellipsized — the old cache badge arrived as `≈70.0 tok/s · …`.
+  So the pill prints the rate in whole tok/s and the cache hit rate in whole
+  floored percents, and pays for at most one badge: it composes
+  `rate → failed/canceled → cache → tool → N sub` in that order and drops (never
+  truncates) whatever `client/format.ts` measures as too wide, tightening the
+  separator first (`· 81%` at a two-digit rate, `·81%` at `≈9.9 tok/s`, nothing
+  at `≈400 tok/s`). Widths are measured in Chromium at the host's 12px
+  `system-ui`, not counted in characters: `failed` is 31 px whole and 38 px
+  summed, and at this budget that difference is the badge. A state whose word
+  does not fit is carried by the icon (`CircleAlert`, `CircleSlash`) — the word
+  is what gets lost, never the state. The popover always carries everything, and
+  so does the hover tooltip where the host enables one (mobile pills have none).
 - Providers that subtract thinking from the reported `output` (OpenCode + local
   reasoning models) get thinking tokens only as an estimate (`thinking ≈`):
   real per-step reasoning counts never reach the plugin API. Upstream request

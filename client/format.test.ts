@@ -4,10 +4,14 @@ import {
   approx,
   fmtDuration,
   fmtPercent,
+  fmtPercentPill,
   fmtPromptTokPerSec,
   fmtRate,
+  fmtRatePill,
   fmtTokPerSec,
   fmtTokens,
+  PILL_LABEL_MAX_PX,
+  pillLabelWidthPx,
   prefillVerdictText,
 } from "./format";
 import type { PrefillWindow } from "./meter";
@@ -129,4 +133,63 @@ test("prompt rates keep the token format the user chose", () => {
     verdict: "ok",
   };
   assert.equal(prefillVerdictText(warm, "plain"), "73\u2009750 tok/s · 1.6s");
+});test("fmtRatePill gives the pill whole tok/s and keeps the decimal only where it decides", () => {
+  assert.equal(fmtRatePill(70.4), "70");
+  assert.equal(fmtRatePill(9.86), "9.9");
+  // Rounding must not smuggle a decimal back in at the boundary: 9.95 is a
+  // whole number the moment the pill prints it.
+  assert.equal(fmtRatePill(9.95), "10");
+  assert.equal(fmtRatePill(9.96), "10");
+  assert.equal(fmtRatePill(4.84), "4.8");
+  assert.equal(fmtRatePill(700), "700");
+  assert.equal(fmtRatePill(12_400), "12k");
+  assert.equal(fmtRatePill(0), "—");
+  assert.equal(fmtRatePill(null), "—");
+});
+test("fmtPercentPill floors, so the pill never claims a hit rate the turn did not have", () => {
+  assert.equal(fmtPercentPill(0.875), "87%");
+  // fmtPercent prints 99.9% here; that fifth character is 12px of the 89 the pill has.
+  assert.equal(fmtPercentPill(0.9991), "99%");
+  assert.equal(fmtPercentPill(0.004), "<1%"); // a sliver of cache reads is not "no cache"
+  assert.equal(fmtPercentPill(0), "0%");
+  assert.equal(fmtPercentPill(1), "100%");
+  assert.equal(fmtPercentPill(null), "—");
+});
+test("the pill width table reproduces what Chromium lays out", () => {
+  // Each expectation is `canvas.measureText` at the host's 12px `system-ui`, the
+  // same engine the desktop app renders the pill with. The tolerance is 1px:
+  // kerning is what it is, and the budget decisions below are not that close.
+  const laidOut: [string, number][] = [
+    ["≈70 tok/s", 52.96],
+    ["10 tok/s", 44.31],
+    ["≈9.9 tok/s", 56.65],
+    ["≈400 tok/s", 61.59],
+    ["≈70 tok/s · 81%", 87.61],
+    ["≈70 tok/s·87%", 82.13],
+    ["≈700 tok/s·81%", 88.42],
+    ["≈400 tok/s·81%", 89.48],
+    ["≈70 tok/s·tool", 78.01],
+    ["≈70 tok/s·2 sub", 87.8],
+    ["≈70 tok/s·failed", 87.54],
+    ["≈70 tok/s·canceled", 107.7],
+  ];
+  for (const [text, px] of laidOut) {
+    const measured = pillLabelWidthPx(text);
+    assert.ok(
+      Math.abs(measured - px) <= 1,
+      `"${text}" budgets ${measured}px, Chromium laid out ${px}px`,
+    );
+  }
+});
+test("the word table measures words whole, because summing characters lies by a badge", () => {
+  // `·` is 3.56px in either table, so subtracting it isolates the word.
+  assert.ok(Math.abs(pillLabelWidthPx("·failed") - 3.56 - 31.01) < 0.6);
+  assert.ok(Math.abs(pillLabelWidthPx("·tool") - 3.56 - 21.49) < 0.6);
+  // Summing `failed`'s characters charges 38.05px, which pushes the word out of
+  // a pill that has room for it at 87.54px.
+  assert.ok(pillLabelWidthPx("≈70 tok/s·failed") <= PILL_LABEL_MAX_PX);
+});
+test("an unknown character is charged the widest known one, never nothing", () => {
+  assert.equal(pillLabelWidthPx("\ue000"), pillLabelWidthPx("%"));
+  assert.ok(pillLabelWidthPx("≈7 tok/s\ue000") > pillLabelWidthPx("≈7 tok/s"));
 });

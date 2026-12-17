@@ -2,12 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   bindPill,
+  computePillView,
+  fitPillLabel,
   PILL_REFRESH_MS,
   samePillView,
   type PillPreferences,
   type PillRegistration,
   type PillView,
 } from "./pill";
+import { PILL_LABEL_MAX_PX, pillLabelWidthPx } from "./format";
 import { createAgentSpeedStore } from "./store";
 import type { TeamView } from "./team";
 
@@ -303,4 +306,83 @@ test("a user wait outranks a call in flight for the paused icon", (t) => {
   // Still a live turn: the label keeps the rate it parked on.
   assert.equal(view.visible, true);
   handle.destroy();
+});
+
+test("the pill spends its 89px on the segments it can pay for, in order", () => {
+  // Widths come from the pill's own font metrics, so these are the decisions the
+  // host would make with an ellipsis: `81%` and `87%` differ by one digit's
+  // width, and that digit is what moves the badge from spaced to tight.
+  assert.equal(fitPillLabel("≈70 tok/s", ["81%"]), "≈70 tok/s · 81%");
+  assert.equal(fitPillLabel("≈70 tok/s", ["87%"]), "≈70 tok/s·87%");
+  // A rate that kept its decimal still gets the badge, just without the spaces.
+  assert.equal(fitPillLabel("≈9.9 tok/s", ["81%"]), "≈9.9 tok/s·81%");
+  // A three-digit rate leaves no room at all: the badge is dropped rather than
+  // truncated, because the host does not shorten a label, it ellipsizes it.
+  assert.equal(fitPillLabel("≈400 tok/s", ["81%"]), "≈400 tok/s");
+  assert.equal(fitPillLabel("≈700 tok/s", ["81%"]), "≈700 tok/s·81%");
+  // Order: a state the user did not choose, then the opt-in number, then the two
+  // counts Paseo's own tracks show beside this pill.
+  assert.equal(
+    fitPillLabel("≈70 tok/s", ["failed", "81%", "tool", "2 sub"]),
+    "≈70 tok/s·failed",
+  );
+  assert.equal(fitPillLabel("≈70 tok/s", ["81%", "tool"]), "≈70 tok/s · 81%");
+  assert.equal(fitPillLabel("≈70 tok/s", ["tool", "2 sub"]), "≈70 tok/s · tool");
+  // `12 sub` and `canceled` are too wide for any rate the pill prints: the icon
+  // carries them instead (pillIcon), and the popover keeps the words.
+  assert.equal(fitPillLabel("≈70 tok/s", ["12 sub"]), "≈70 tok/s");
+  assert.equal(fitPillLabel("≈70 tok/s", ["canceled"]), "≈70 tok/s");
+});
+
+test("no combination of turn state, badge and rate asks the host to truncate", () => {
+  const rates = ["—", "≈9.9 tok/s", "≈70 tok/s", "≈700 tok/s", "≈400 tok/s", "≈1.2k tok/s"];
+  const extras = ["failed", "canceled", "81%", "99.9%", "tool", "12 sub", "2 sub"];
+  for (const rate of rates) {
+    const label = fitPillLabel(rate, extras);
+    assert.ok(
+      pillLabelWidthPx(label) <= PILL_LABEL_MAX_PX || pillLabelWidthPx(rate) > PILL_LABEL_MAX_PX,
+      `"${label}" asks for ${pillLabelWidthPx(label)}px`,
+    );
+  }
+});
+
+test("the cache badge reaches the pill as a percent and never as a word", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const h = makeHarness({ prefs: defaultPrefs({ showCacheInPill: true }) });
+  h.store.dispatch({ t: "turn_started", at: h.clock, turnId: "t1" });
+  h.advanceClock(1000);
+  h.store.dispatch({ t: "usage", at: h.clock, usage: { input: 0, output: 0 } });
+  h.advanceClock(1000);
+  // Cache reads larger than the prompt counter proves disjoint counters, so the
+  // hit rate is 700 / (100 + 700) = 87.5%.
+  h.store.dispatch({ t: "usage", at: h.clock, usage: { input: 100, output: 100, cached: 700 } });
+  const view = computePillView(h.store, defaultPrefs({ showCacheInPill: true }), h.clock);
+  assert.ok(view.label.endsWith("87%"), view.label);
+  assert.doesNotMatch(view.label, /cached/);
+  assert.ok(pillLabelWidthPx(view.label) <= PILL_LABEL_MAX_PX, view.label);
+  // The tooltip and the popover keep the fuller statement.
+  assert.match(view.title, /cache 88%/);
+  // Off is still off: no percent anywhere in the label.
+  const off = computePillView(h.store, defaultPrefs(), h.clock);
+  assert.doesNotMatch(off.label, /%/);
+});
+
+test("a state the label had to give up is carried by the pill's icon", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+  const h = makeHarness();
+  h.store.dispatch({ t: "turn_started", at: h.clock, turnId: "t1" });
+  h.advanceClock(1000);
+  h.store.dispatch({ t: "usage", at: h.clock, usage: { input: 0, output: 0 } });
+  h.advanceClock(1000);
+  h.store.dispatch({ t: "usage", at: h.clock, usage: { input: 100, output: 400, cached: 3_900 } });
+  h.advanceClock(50);
+  h.store.dispatch({ t: "turn_ended", at: h.clock, kind: "failed", turnId: "t1" });
+  const failed = computePillView(h.store, defaultPrefs(), h.clock);
+  assert.equal(failed.icon, "CircleAlert");
+  h.store.dispatch({ t: "reset" });
+  h.store.dispatch({ t: "turn_started", at: h.clock, turnId: "t2" });
+  h.advanceClock(1000);
+  h.store.dispatch({ t: "turn_ended", at: h.clock, kind: "canceled", turnId: "t2" });
+  const canceled = computePillView(h.store, defaultPrefs(), h.clock);
+  assert.equal(canceled.icon, "CircleSlash");
 });
