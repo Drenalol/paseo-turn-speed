@@ -231,6 +231,52 @@ Validation rules the registries enforce (worth keeping either way):
   `failed` on 0.18.2 for the same reason, which is the intended answer rather
   than a broken build. The listing keeps resolving the 1.5.0 icon until the
   bot's bump PR merges upstream.
+- 2026-12-17 — v1.5.2 (fix): the pill stopped asking Paseo for width Paseo does
+  not give. The composer pill is capped at `maxWidth: 160` and the host
+  ellipsizes anything longer, and its chrome — 1px border each side, 12px
+  horizontal padding, 16px icon, 12px popover chevron, two 8px gaps — takes
+  70.4px of that, so the label has **89px** (verified end to end: an 88.0px label
+  draws a 158.45px pill; the cap is per pill, not per track, because the track is
+  a horizontal ScrollView and never squeezes a pill). The cache badge asked for
+  143px and arrived as `≈70.0 tok/s · …`, and `· 1 sub · tool` (121px) had the
+  same defect with the option off. So: the rate prints whole tok/s from 10 up
+  (the decimal is 11px — a whole badge here), the cache hit rate prints whole
+  percents **floored** (`99.9%` is a fifth character the pill cannot pay, and
+  flooring cannot claim a rate the turn did not have; a sliver stays `<1%` rather
+  than becoming `0%`), and `· 81% cached` lost the word that could never fit
+  (`cache ` alone is 36px of the 89). Widths are measured in Chromium at the
+  host's `fontSize.sm` 12px `system-ui`, the engine the desktop app lays out
+  with — per character for numbers, whole words for `tool`/`sub`/`failed`/
+  `canceled`, because summing characters mislays `failed` by 7px (38.05 vs 31.01)
+  and `tool` in the *unsafe* direction (21.58 vs 21.49), i.e. it would have
+  promised fits that truncate. `fitPillLabel` then pays for segments in the order
+  the pill gives them up — rate, state, cache, `tool`, `N sub` — trying the spaced
+  separator (`· 81%`, 87.8px at `≈70 tok/s`), then the tight one (`·81%`, 84.6px
+  at `≈9.9 tok/s`), then dropping the segment: the host does not shorten a label,
+  it ellipsizes it. At `≈400 tok/s` even the tight badge (89.5px) is over budget,
+  so it is gone and the popover carries it. A state whose word cannot fit is
+  carried by the icon instead (`CircleAlert` for failed, `CircleSlash` for
+  `canceled`, whose word never fit at any rate): only the word is ever lost. The
+  tooltip keeps the full sentence at full precision, so it can read `70.0` beside
+  a pill that had to print `70`; on mobile there is no tooltip (`enabledOnMobile:
+  false`), so the popover is the full statement there. Verified at 176 tests (+9):
+  the width table pinned against 12 Chromium-measured labels, the two new
+  formatters including the `9.95 → 10` boundary that must not print `10.0`, every
+  fit/drop decision above, and an invariant that no combination of state, badge
+  and rate asks for more than 89px. The 1.3.0 cache-in-pill feature had **no**
+  test at all, which is how a 143px label sat in a 160px box through three
+  releases. Published 2026-12-17 04:46Z as shasum `26a2273c` (20 files, 287 kB
+  unpacked), and the staged publish had already resolved to `latest: 1.5.2` by
+  the first `npm view` — the first release of this plugin with no staging wait to
+  measure. Both passkeys were required again (`npm whoami` answered 401, so a
+  `/login/cli/` confirmation and then a separate `/auth/cli/` for the publish,
+  both driven through `expect` with `/usr/local/bin/npm`). Both smoke installs
+  came back `running` — npm at 1.5.2, git at `1bb4886` — which on this machine's
+  0.21.5 daemon is the first time the `>=0.21.0` gate let them through at all.
+  Unchanged: the listing keeps resolving 1.5.1 until the bot's bump PR merges,
+  `images/` still shows the decimal-rate pill from 15.10, and the fresh
+  0.21-canvas screenshots are still owed (a metadata-only release, its own bump
+  PR, and the visual pass of the 1.5.1 popover that 0.18.2 never let anyone make).
 
 ## 1.5.0 — prompt processing tok/s (β), and the instruments that measured it
 
