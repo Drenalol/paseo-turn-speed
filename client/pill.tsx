@@ -6,6 +6,7 @@ import {
   fmtRate,
   fmtRatePill,
   fmtTokens,
+  type DisplayLocale,
   PILL_LABEL_MAX_PX,
   pillLabelWidthPx,
 } from "./format";
@@ -24,6 +25,7 @@ export interface PillPreferences {
   tokenFormat: "compact" | "plain";
   showCacheInPill: boolean;
   maxPlausibleTokPerSec: number;
+  language?: DisplayLocale;
 }
 
 /** Minimal button registration contract, satisfied by `PluginButtonRegistration`. */
@@ -70,21 +72,24 @@ export function computePillView(
   now: number,
   team?: TeamView | null,
 ): PillView {
+  const locale = prefs.language ?? "en";
+  const chinese = locale === "zh-CN";
   const state = store.state;
   const phase = state.phase;
   if (phase === "idle") {
     return {
-      label: "\u2014 tok/s",
+      label: chinese ? "\u2014 令牌/秒" : "\u2014 tok/s",
       icon: "Gauge",
       visible: prefs.showIdlePills,
-      title: "Turn speed",
+      title: chinese ? "回合速度" : "Turn speed",
     };
   }
   const summary = store.summary(now);
   const rate = headlineTokPerSec(store, prefs, now);
   const isApprox = summary.approx;
-  const rateText = rate === null ? "\u2014" : `${approx(fmtRatePill(rate), isApprox)} tok/s`;
-  const titleRateText = rate === null ? "\u2014" : `${approx(fmtRate(rate), isApprox)} tok/s`;
+  const unit = chinese ? "令牌/秒" : "tok/s";
+  const rateText = rate === null ? "\u2014" : `${approx(fmtRatePill(rate), isApprox)} ${unit}`;
+  const titleRateText = rate === null ? "\u2014" : `${approx(fmtRate(rate), isApprox)} ${unit}`;
   const running = phase === "running";
   const waiting = summary.waiting;
   // A tool call in flight is the other way a turn produces nothing: the rate
@@ -99,34 +104,34 @@ export function computePillView(
   // next, then the cache hit rate they opted into, then the two counts Paseo's
   // own Tasks/Subagents tracks already show beside this pill.
   const extras: string[] = [];
-  if (phase === "failed") extras.push("failed");
-  if (phase === "canceled") extras.push("canceled");
+  if (phase === "failed") extras.push(chinese ? "失败" : "failed");
+  if (phase === "canceled") extras.push(chinese ? "已取消" : "canceled");
   if (prefs.showCacheInPill && summary.cacheHitRate !== null) {
     extras.push(fmtPercentPill(summary.cacheHitRate));
   }
-  if (tooling) extras.push("tool");
-  if (teamRunning) extras.push(`${teamRunning.running} sub`);
+  if (tooling) extras.push(chinese ? "工具" : "tool");
+  if (teamRunning) extras.push(chinese ? `${teamRunning.running} 子代理` : `${teamRunning.running} sub`);
   // The accessible/hover title is not width-limited: it carries what the label
   // had to give up, at full precision (so its rate may read 70.0 where the pill
   // had to print 70).
-  const titleParts = [`Turn speed ${titleRateText} decode`];
-  if (waiting) titleParts.push("waiting");
-  if (tooling) titleParts.push("tool running");
+  const titleParts = [chinese ? `回合速度 ${titleRateText} 解码` : `Turn speed ${titleRateText} decode`];
+  if (waiting) titleParts.push(chinese ? "等待中" : "waiting");
+  if (tooling) titleParts.push(chinese ? "工具运行中" : "tool running");
   if (teamRunning) {
     // Keep the sheet title on one phone line: the short `N sub` form matches
     // the pill label; the full breakdown is in the popover body.
-    const teamLabel = `${teamRunning.running} sub`;
+    const teamLabel = chinese ? `${teamRunning.running} 子代理` : `${teamRunning.running} sub`;
     titleParts.push(
       teamRunning.liveTokPerSec === null
         ? teamLabel
-        : `${teamLabel} @ ${approx(fmtRate(teamRunning.liveTokPerSec), teamRunning.approx)} tok/s`,
+        : `${teamLabel} @ ${approx(fmtRate(teamRunning.liveTokPerSec), teamRunning.approx)} ${unit}`,
     );
   }
   if (summary.estTokens > 0) {
-    titleParts.push(`${approx(fmtTokens(summary.estTokens, prefs.tokenFormat), isApprox)} tok`);
+    titleParts.push(`${approx(fmtTokens(summary.estTokens, prefs.tokenFormat), isApprox)} ${chinese ? "令牌" : "tok"}`);
   }
-  if (summary.prefillMs !== null) titleParts.push(`TTFT ${fmtDuration(summary.prefillMs)}`);
-  if (summary.cacheHitRate !== null) titleParts.push(`cache ${fmtPercent(summary.cacheHitRate)}`);
+  if (summary.prefillMs !== null) titleParts.push(`${chinese ? "首字延迟" : "TTFT"} ${fmtDuration(summary.prefillMs)}`);
+  if (summary.cacheHitRate !== null) titleParts.push(`${chinese ? "缓存" : "cache"} ${fmtPercent(summary.cacheHitRate)}`);
   return {
     label: fitPillLabel(rateText, extras),
     icon: pillIcon(phase, running, waiting, tooling),

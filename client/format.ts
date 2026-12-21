@@ -51,9 +51,16 @@ export function approx(value: string, isApprox: boolean): string {
   return isApprox ? `\u2248${value}` : value;
 }
 
-export function fmtTokPerSec(rate: number | null, isApprox: boolean): string {
+export type DisplayLocale = "en" | "zh-CN";
+
+export function fmtTokPerSec(
+  rate: number | null,
+  isApprox: boolean,
+  locale: DisplayLocale = "en",
+): string {
   const text = fmtRate(rate);
-  return text === "—" ? text : `${approx("", isApprox)}${text} tok/s`;
+  if (text === "—") return text;
+  return `${approx("", isApprox)}${text} ${locale === "zh-CN" ? "令牌/秒" : "tok/s"}`;
 }
 
 /**
@@ -237,10 +244,12 @@ export function fmtPercentPill(ratio: number | null): string {
 export function fmtPromptTokPerSec(
   rate: number | null,
   tokenFormat: "compact" | "plain" = "compact",
+  locale: DisplayLocale = "en",
 ): string {
   if (rate === null || !Number.isFinite(rate) || rate <= 0) return "—";
-  if (tokenFormat === "plain") return `${fmtTokens(rate, "plain")} tok/s`;
-  return rate < 10_000 ? `${fmtRate(rate)} tok/s` : `${fmtTokens(rate)} tok/s`;
+  const unit = locale === "zh-CN" ? "令牌/秒" : "tok/s";
+  if (tokenFormat === "plain") return `${fmtTokens(rate, "plain")} ${unit}`;
+  return rate < 10_000 ? `${fmtRate(rate)} ${unit}` : `${fmtTokens(rate)} ${unit}`;
 }
 
 /**
@@ -270,14 +279,26 @@ const PREFILL_REFUSAL: Record<
 export function prefillVerdictText(
   window: PrefillWindow,
   tokenFormat: "compact" | "plain" = "compact",
+  locale: DisplayLocale = "en",
 ): string {
   const dur = fmtDuration(window.windowMs);
+  const unitLocale = locale === "zh-CN" ? "zh-CN" : "en";
   if (window.verdict === "ok") {
-    return `${fmtPromptTokPerSec(window.tokPerSec, tokenFormat)} · ${dur}`;
+    return `${fmtPromptTokPerSec(window.tokPerSec, tokenFormat, unitLocale)} · ${dur}`;
   }
-  if (window.verdict === "cache-only") return `${dur} · all cached`;
+  if (window.verdict === "cache-only") return `${dur} · ${locale === "zh-CN" ? "全部来自缓存" : "all cached"}`;
   if (window.verdict === "too-small") {
-    return `${dur} · ${fmtTokens(window.computedTokens, tokenFormat)} tok: queue`;
+    return `${dur} · ${fmtTokens(window.computedTokens, tokenFormat)} ${locale === "zh-CN" ? "令牌：队列" : "tok: queue"}`;
   }
-  return `${dur} · ${PREFILL_REFUSAL[window.verdict]}`;
+  const reason = locale === "zh-CN"
+    ? {
+        "no-prompt-tokens": "未报告提示词",
+        "too-short": "分辨率不足",
+        "over-cap": "超过提示词上限",
+        "several-calls": "多个调用",
+        "unmatched-payload": "未观测到调用",
+        "cache-shape": "请检查缓存计数方式",
+      }[window.verdict]
+    : PREFILL_REFUSAL[window.verdict];
+  return `${dur} · ${reason}`;
 }

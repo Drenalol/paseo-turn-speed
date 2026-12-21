@@ -11,6 +11,7 @@ import {
   fmtPromptTokPerSec,
   fmtTokPerSec,
   fmtTokens,
+  type DisplayLocale,
   prefillVerdictText,
 } from "./format";
 import { popoverSurface } from "./layout";
@@ -103,6 +104,25 @@ function Row({ styles, label, value }: { styles: Styles; label: string; value: s
   );
 }
 
+function localizeAuditNote(note: string): string {
+  const replacements: Array<[RegExp, string]> = [
+    [/^No baseline on payload #(\d+) when it arrived: /, "载荷 #$1 到达时没有基线："],
+    [/ stood against nothing/, " 没有可比较的基线"],
+    [/\. The meter read them as the baseline it had never had, credited none of them, and started the turn's totals here\./, "。计量器将其作为缺失的基线，不计入任何令牌，并从这里开始统计本回合。"],
+    [/^(\d+) payload(s?) restarted a provider counter: the whole value was counted as one step's tokens, not a difference\./, "$1 个载荷重置了服务商计数器：完整数值按一个步骤的令牌计入，而不是按差值计算。"],
+    [/^(\d+) step(s?) reported a prompt of up to /, "$1 个步骤报告的提示词最多为 "],
+    [/ against a (\S+) context: that counter is not this call's prompt, so the cache hit rate and the prefill row describe something else\./, "，而上下文为 $1：该计数器不是本次调用的提示词，因此缓存命中率和预填充行描述的是其他数据。"],
+    [/^Turn prompt (\S+) exceeds the (\S+) window: the counters behind it were summed more than once\./, "回合提示词 $1 超过 $2 窗口：其背后的计数器被重复累加。"],
+    [/^(\d+) payload(s?) accounted a prompt larger than the (\S+) context it arrived with (up to (\S+) in one), without opening a step: those counters hold the session's history, and their tokens sit in the turn totals unmeasured\./, "$1 个载荷记录的提示词超过到达时的 $2 上下文（单个最多 $3），但没有打开步骤：这些计数器包含会话历史，其令牌未测量地留在回合总数中。"],
+    [/^(\d+) payload(s?) claimed a prompt larger than the (\S+) context it arrived with (up to (\S+) in one): the excess was refused, so the step's prompt and cache figures cover one context window rather than the claim\./, "$1 个载荷声称的提示词超过到达时的 $2 上下文（单个最多 $3）：超出部分已拒绝，因此步骤提示词和缓存数据只覆盖一个上下文窗口。"],
+    [/^(\d+) usage payloads closed (\d+) model calls(.*): (\d+) step(s?) (?:is|are) the average of a group, so its window is not one call's decode\./, "$1 个用量载荷关闭了 $2 个模型调用$3：$4 个步骤是调用组的平均值，其窗口不是单次调用的解码。"],
+    [/^Estimated thinking \((\S+) tok from (\S+) reasoning chars\) exceeds everything the provider reported as output \((\S+) tok\): /, "估算的思考（$1 个令牌，来自 $2 个推理字符）超过服务商报告的全部输出（$3 个令牌）："],
+    [/^(\S+) reasoning characters streamed with no model on record for where its thinking tokens live: none of them are in the turn's totals\./, "流式传输了 $1 个推理字符，但没有记录模型如何计入思考令牌：这些令牌都不在回合总数中。"],
+    [/^(\w+) reads ([\d.]+)x the (\w+) number: what streamed and what the windows were charged do not match\./, "$1 速率是 $3 的 $2 倍：流式数据与窗口计费不一致。"],
+  ];
+  return replacements.reduce((value, [pattern, replacement]) => value.replace(pattern, replacement), note);
+}
+
 /**
  * Builds the popover body for one agent's pill. The returned component is a
  * stable identity so updating the pill never closes an open popover.
@@ -119,6 +139,8 @@ export function makeSpeedDetails(
     const settings = useSettings(preferences);
     const styles = useMemo(() => buildStyles(theme, layout.compact), [theme, layout.compact]);
     const prefs = getPrefs();
+    const locale: DisplayLocale = prefs.language ?? "en";
+    const chinese = locale === "zh-CN";
     const now = Date.now();
     const state = store.state;
     const summary = store.summary(now);
@@ -175,7 +197,7 @@ export function makeSpeedDetails(
       summary.prefillMs === null
         ? null
         : firstWindow
-          ? prefillVerdictText(firstWindow, prefs.tokenFormat)
+          ? prefillVerdictText(firstWindow, prefs.tokenFormat, locale)
           : cacheDominant
             ? `${fmtTokens(summary.firstStepPromptTokens ?? 0, prefs.tokenFormat)} new + ${fmtTokens(
                 summary.firstStepCachedTokens ?? 0,
@@ -213,7 +235,7 @@ export function makeSpeedDetails(
         <View style={styles.header}>
           <Text style={styles.title}>
             {running ? (state.pausedAt !== null ? "\u23f8 " : "\u26a1 ") : ""}
-            {fmtTokPerSec(summary.tokPerSecDecode, summary.approx)} decode
+            {fmtTokPerSec(summary.tokPerSecDecode, summary.approx, locale)} {chinese ? "解码" : "decode"}
           </Text>
           {model ? (
             <Text style={styles.model} numberOfLines={1} ellipsizeMode="middle">
@@ -223,7 +245,7 @@ export function makeSpeedDetails(
         </View>
         {basis !== null ? (
           <View style={styles.basis}>
-            <Text style={styles.label}>pill shows</Text>
+            <Text style={styles.label}>{chinese ? "胶囊显示" : "pill shows"}</Text>
             <View style={styles.chips}>
               {(["live", "decode", "whole"] as const).map((label) => {
                 const value = label === "whole" ? "turn" : label;
@@ -234,7 +256,9 @@ export function makeSpeedDetails(
                     onPress={() => setBasis(value)}
                     style={on ? styles.chipOn : styles.chip}
                   >
-                    <Text style={on ? styles.chipTextOn : styles.chipText}>{label}</Text>
+                    <Text style={on ? styles.chipTextOn : styles.chipText}>
+                      {chinese ? ({ live: "实时", decode: "解码", whole: "整回合" }[label]) : label}
+                    </Text>
                   </Pressable>
                 );
               })}
@@ -244,45 +268,44 @@ export function makeSpeedDetails(
         <ScrollView style={styles.scroll}>
           <View style={styles.scrollBody}>
           {running && live !== null ? (
-            <Row styles={styles} label={`live (${prefs.liveWindowSec}s)`} value={fmtTokPerSec(live, summary.approx)} />
+            <Row styles={styles} label={`${chinese ? "实时" : "live"} (${prefs.liveWindowSec}s)`} value={fmtTokPerSec(live, summary.approx, locale)} />
           ) : null}
           {summary.tokPerSecTurn !== null ? (
             <Row
               styles={styles}
-              label="whole turn"
-              value={fmtTokPerSec(summary.tokPerSecTurn, summary.approx)}
+              label={chinese ? "整回合" : "whole turn"}
+              value={fmtTokPerSec(summary.tokPerSecTurn, summary.approx, locale)}
             />
           ) : null}
           {summary.prefillMs !== null ? (
             <Row
               styles={styles}
-              label={prefs.promptSpeed ? "prefill / TTFT \u03b2" : "prefill / TTFT"}
+              label={prefs.promptSpeed ? (chinese ? "预填充 / 首字延迟 β" : "prefill / TTFT β") : (chinese ? "预填充 / 首字延迟" : "prefill / TTFT")}
               value={prefillValue ?? "\u2014"}
             />
           ) : null}
           {cacheLoad !== null ? (
             <Row
               styles={styles}
-              label={"cache load \u03b2"}
-              value={`${fmtPromptTokPerSec(cacheLoad.cacheLoadTokPerSec, prefs.tokenFormat)} \u00b7 ${fmtTokens(
+              label={chinese ? "缓存加载 β" : "cache load β"}
+              value={`${fmtPromptTokPerSec(cacheLoad.cacheLoadTokPerSec, prefs.tokenFormat, locale)} \u00b7 ${fmtTokens(
                 cacheLoad.cachedTokens,
                 prefs.tokenFormat,
-              )} tok`}
+              )} ${chinese ? "令牌" : "tok"}`}
             />
           ) : null}
           {pooled !== null ? (
             <Row
               styles={styles}
-              label={"prompt tok/s \u03b2"}
-              value={`${fmtPromptTokPerSec(pooled.pooledTokPerSec, prefs.tokenFormat)} over ${
+              label={chinese ? "提示词令牌/秒 β" : "prompt tok/s β"}
+              value={`${fmtPromptTokPerSec(pooled.pooledTokPerSec, prefs.tokenFormat, locale)} ${chinese ? "覆盖" : "over"} ${
                 pooled.samples
-              } window${pooled.samples === 1 ? "" : "s"}`}
+              } ${chinese ? "个窗口" : `window${pooled.samples === 1 ? "" : "s"}`}`}
             />
           ) : null}
           {showPrefillHint ? (
             <Text style={styles.label}>
-              prompt and cache rates share their window with queueing: on a hosted provider both
-              are floors
+              {chinese ? "提示词和缓存速率的窗口包含排队时间：在托管服务商上两者都只是下限" : "prompt and cache rates share their window with queueing: on a hosted provider both are floors"}
             </Text>
           ) : null}
           {prefill?.shapeAssumed ? (
@@ -290,14 +313,13 @@ export function makeSpeedDetails(
             // counters and can never prove folded ones, so where the cache carried
             // the prompt this row divides the smaller of two possible numerators.
             <Text style={styles.label}>
-              prompt rate assumes the prompt counter already holds the cache reads: separate
-              counters would make it a floor
+              {chinese ? "提示词速率假定提示词计数已包含缓存读取；若计数分开，该速率只是下限" : "prompt rate assumes the prompt counter already holds the cache reads: separate counters would make it a floor"}
             </Text>
           ) : null}
           <Row
             styles={styles}
-            label="tokens"
-            value={`in ${fmtTokens(summary.inputTokens, prefs.tokenFormat)} · out ${approx(
+            label={chinese ? "令牌" : "tokens"}
+            value={`${chinese ? "输入" : "in"} ${fmtTokens(summary.inputTokens, prefs.tokenFormat)} · ${chinese ? "输出" : "out"} ${approx(
               fmtTokens(summary.estTokens, prefs.tokenFormat),
               summary.approx,
             )}`}
@@ -305,15 +327,15 @@ export function makeSpeedDetails(
           {summary.thinkingTokens >= 10 ? (
             <Row
               styles={styles}
-              label={"thinking \u2248"}
-              value={`${approx(fmtTokens(summary.thinkingTokens, prefs.tokenFormat), true)} tok (not in reported out)`}
+              label={chinese ? "思考 ≈" : "thinking ≈"}
+              value={`${approx(fmtTokens(summary.thinkingTokens, prefs.tokenFormat), true)} ${chinese ? "令牌（未计入报告的输出）" : "tok (not in reported out)"}`}
             />
           ) : null}
           {summary.cacheHitRate !== null ? (
             <Row
               styles={styles}
-              label="cache hit"
-              value={`${fmtPercent(summary.cacheHitRate)} · cached ${fmtTokens(
+              label={chinese ? "缓存命中" : "cache hit"}
+              value={`${fmtPercent(summary.cacheHitRate)} · ${chinese ? "缓存" : "cached"} ${fmtTokens(
                 summary.cachedTokens,
                 prefs.tokenFormat,
               )} / ${fmtTokens(summary.promptTokens, prefs.tokenFormat)}`}
@@ -322,36 +344,36 @@ export function makeSpeedDetails(
           {state.ctxUsed !== null && state.ctxMax !== null ? (
             <Row
               styles={styles}
-              label="context"
+              label={chinese ? "上下文" : "context"}
               value={`${fmtTokens(state.ctxUsed, prefs.tokenFormat)} / ${fmtTokens(state.ctxMax, prefs.tokenFormat)}`}
             />
           ) : null}
           <Row
             styles={styles}
-            label="steps"
-            value={`${summary.steps}${summary.waitMs > 0 ? ` \u00b7 gaps ${fmtDuration(summary.waitMs)}` : ""}`}
+            label={chinese ? "步骤" : "steps"}
+            value={`${summary.steps}${summary.waitMs > 0 ? ` \u00b7 ${chinese ? "间隔" : "gaps"} ${fmtDuration(summary.waitMs)}` : ""}`}
           />
           {summary.toolMs > 0 || summary.tooling ? (
             <Row
               styles={styles}
-              label={summary.tooling ? "in a tool" : "tool time"}
+              label={summary.tooling ? (chinese ? "工具运行中" : "in a tool") : (chinese ? "工具耗时" : "tool time")}
               value={fmtDuration(summary.toolMs)}
             />
           ) : null}
           {summary.userWaitMs > 0 || summary.waiting ? (
             <Row
               styles={styles}
-              label={summary.waiting ? "waiting for you" : "user wait"}
+              label={summary.waiting ? (chinese ? "等待你的操作" : "waiting for you") : (chinese ? "用户等待" : "user wait")}
               value={fmtDuration(summary.userWaitMs)}
             />
           ) : null}
           {team.members.length > 0 || summary.delegated || summary.delegatedMs > 0 ? (
             <Row
               styles={styles}
-              label={summary.delegated ? "subagents" : "delegated"}
+              label={summary.delegated ? (chinese ? "子代理" : "subagents") : (chinese ? "已委派" : "delegated")}
               value={
                 team.running > 0
-                  ? `${team.running} running \u00b7 ${fmtDuration(summary.delegatedMs)}`
+                  ? `${team.running} ${chinese ? "运行中" : "running"} \u00b7 ${fmtDuration(summary.delegatedMs)}`
                   : fmtDuration(summary.delegatedMs)
               }
             />
@@ -361,78 +383,77 @@ export function makeSpeedDetails(
               key={member.id}
               styles={styles}
               label={member.title ?? member.id.slice(0, 8)}
-              value={`${member.running ? fmtTokPerSec(member.liveTokPerSec, member.approx) : "\u2713"} \u00b7 ${approx(
+              value={`${member.running ? fmtTokPerSec(member.liveTokPerSec, member.approx, locale) : "\u2713"} \u00b7 ${approx(
                 fmtTokens(member.estTokens, prefs.tokenFormat),
                 member.approx,
-              )} tok`}
+              )} ${chinese ? "令牌" : "tok"}`}
             />
           ))}
           {team.running > 0 && (team.liveTokPerSec !== null || team.estTokens > 0) ? (
             <Row
               styles={styles}
-              label="team"
-              value={`${fmtTokPerSec(team.liveTokPerSec, team.approx)} \u00b7 ${approx(
+              label={chinese ? "团队" : "team"}
+              value={`${fmtTokPerSec(team.liveTokPerSec, team.approx, locale)} \u00b7 ${approx(
                 fmtTokens(team.estTokens, prefs.tokenFormat),
                 team.approx,
-              )} tok`}
+              )} ${chinese ? "令牌" : "tok"}`}
             />
           ) : null}
           {summary.totalMs !== null ? (
-            <Row styles={styles} label="turn time" value={fmtDuration(summary.totalMs)} />
+            <Row styles={styles} label={chinese ? "回合耗时" : "turn time"} value={fmtDuration(summary.totalMs)} />
           ) : null}
           {summary.partial && summary.observedMs !== null && summary.totalMs !== null ? (
             <Row
               styles={styles}
-              label="observed"
-              value={`${fmtDuration(summary.observedMs)} of ${fmtDuration(summary.totalMs)}`}
+              label={chinese ? "已观测" : "observed"}
+              value={`${fmtDuration(summary.observedMs)} ${chinese ? "/" : "of"} ${fmtDuration(summary.totalMs)}`}
             />
           ) : null}
-          <Row styles={styles} label="calibration" value={`${cpt.toFixed(1)} chars/tok`} />
+          <Row styles={styles} label={chinese ? "校准" : "calibration"} value={`${cpt.toFixed(1)} ${chinese ? "字符/令牌" : "chars/tok"}`} />
           {summary.partial ? (
             <Text style={styles.hint}>
-              Discovered while it was running: steps, tokens and cache cover the observed stretch
-              only, so no whole-turn rate is claimed.
+              {chinese ? "回合运行中发现：步骤、令牌和缓存仅覆盖已观测区间，因此不提供整回合速率。" : "Discovered while it was running: steps, tokens and cache cover the observed stretch only, so no whole-turn rate is claimed."}
             </Text>
           ) : null}
           {noUsage ? (
             <Text style={styles.hint}>
               {store.everSawUsage
-                ? "\u2248 estimated from characters: the current model call reports its usage when it finishes."
-                : "\u2248 estimated from characters: no usage events from the provider. For exact tokens enable options.includeUsage: true for this model."}
+                ? (chinese ? "≈ 根据字符估算：当前模型调用结束时才会报告用量。" : "≈ estimated from characters: the current model call reports its usage when it finishes.")
+                : (chinese ? "≈ 根据字符估算：服务商未发送用量事件。如需精确令牌数，请为此模型启用 options.includeUsage: true。" : "≈ estimated from characters: no usage events from the provider. For exact tokens enable options.includeUsage: true for this model.")}
             </Text>
           ) : null}
           {audit ? (
             <View style={{ gap: 3 }}>
               <Row
                 styles={styles}
-                label="usage payloads"
-                value={`${audit.events} · ${audit.stepEvents} windows${
-                  audit.seededEvents ? ` · ${audit.seededEvents} baseline` : ""
-                }${audit.restartedEvents ? ` · ${audit.restartedEvents} reset` : ""}`}
+                label={chinese ? "用量载荷" : "usage payloads"}
+                value={`${audit.events} · ${audit.stepEvents} ${chinese ? "窗口" : "windows"}${
+                  audit.seededEvents ? ` · ${audit.seededEvents} ${chinese ? "基线" : "baseline"}` : ""
+                }${audit.restartedEvents ? ` · ${audit.restartedEvents} ${chinese ? "重置" : "reset"}` : ""}`}
               />
               <Row
                 styles={styles}
-                label="calls behind steps"
-                value={`${audit.calls}${audit.callsOpen ? ` (+${audit.callsOpen} open)` : ""}${
-                  audit.aggregatedSteps ? ` · ${audit.aggregatedSteps} grouped` : ""
+                label={chinese ? "步骤背后的调用" : "calls behind steps"}
+                value={`${audit.calls}${audit.callsOpen ? ` (+${audit.callsOpen} ${chinese ? "开放" : "open"})` : ""}${
+                  audit.aggregatedSteps ? ` · ${audit.aggregatedSteps} ${chinese ? "已合并" : "grouped"}` : ""
                 }`}
               />
               {audit.maxStepPrompt > 0 ? (
                 <Row
                   styles={styles}
-                  label="largest step prompt"
+                  label={chinese ? "最大步骤提示词" : "largest step prompt"}
                   value={`${fmtTokens(audit.maxStepPrompt, prefs.tokenFormat)}${
-                    audit.impossiblePrompt > 0 ? " · over context" : ""
-                  }${audit.clampedPromptEvents > 0 ? " · claim clamped" : ""}`}
+                    audit.impossiblePrompt > 0 ? ` · ${chinese ? "超出上下文" : "over context"}` : ""
+                  }${audit.clampedPromptEvents > 0 ? ` · ${chinese ? "已限制" : "claim clamped"}` : ""}`}
                 />
               ) : null}
               {summary.unattributedTokens + summary.implausibleTokens > 0 ? (
                 <Row
                   styles={styles}
-                  label="tokens without a window"
-                  value={`${fmtTokens(summary.unattributedTokens, prefs.tokenFormat)} unmeasured${
+                  label={chinese ? "无窗口令牌" : "tokens without a window"}
+                  value={`${fmtTokens(summary.unattributedTokens, prefs.tokenFormat)} ${chinese ? "未测量" : "unmeasured"}${
                     summary.implausibleTokens > 0
-                      ? ` · ${fmtTokens(summary.implausibleTokens, prefs.tokenFormat)} refused`
+                      ? ` · ${fmtTokens(summary.implausibleTokens, prefs.tokenFormat)} ${chinese ? "已拒绝" : "refused"}`
                       : ""
                   }`}
                 />
@@ -444,12 +465,12 @@ export function makeSpeedDetails(
               ) : null}
               <Pressable onPress={shareTrace}>
                 <Text style={styles.traceHead}>
-                  {`\u21b3 export trace (${trace.length} payloads) to the console`}
+                  {chinese ? `↳ 将跟踪（${trace.length} 个载荷）导出到控制台` : `↳ export trace (${trace.length} payloads) to the console`}
                 </Text>
               </Pressable>
               {audit.notes.map((note) => (
                 <Text key={note} style={styles.hint}>
-                  {`\u26a0 ${note}`}
+                  {`\u26a0 ${chinese ? localizeAuditNote(note) : note}`}
                 </Text>
               ))}
             </View>

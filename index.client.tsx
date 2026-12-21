@@ -882,7 +882,7 @@ export default function contribute(client: PluginClientContext) {
   cleanups.push(
     client.addSettingsScreen({
       id: "preferences",
-      title: "Turn speed",
+      title: "速度监视",
       icon: "Gauge",
       Component: makeSettingsScreen(() => void refreshPrefs()),
     }),

@@ -1,38 +1,15 @@
-# turn-speed
+# Turn speed
 
-A composer pill on every agent that shows how fast the model is decoding: live
-tok/s while a turn runs, final tok/s and token totals after it, and a popover
-with the breakdown — prefill/TTFT, in/out tokens, prompt cache hit rate,
-model-call steps, tool wait time, and context occupancy.
+Turn speed adds a composer pill to each agent. It shows the current or final decode rate and opens a breakdown of prefill/TTFT, input and output tokens, prompt-cache hits, model-call steps, tool time, user waits, delegation, and context occupancy.
 
-Speed is measured over decode windows only: tool waits, long pauses, and prompt
-prefill are separated out, so the number reflects generation speed rather than
-turn latency. When the provider reports real usage (for OpenCode/MLX models
-enable `options.includeUsage: true` in the provider config), numbers are exact.
-Without usage the plugin estimates tokens from streamed characters, marks them
-with `≈`, and auto-calibrates a per-model chars/token ratio from every step that
-does report usage. Reasoning models whose provider subtracts thinking from the
-reported output are detected automatically; their rates include an estimate of
-the thinking tokens (streamed reasoning characters converted with a measured
-reasoning-specific chars/token ratio), and the popover shows it as a separate
-`thinking ≈` line. The verdict is per model and remembered across reloads:
-switching models or a provider config that starts including thinking revokes it,
-so nothing is double-counted.
+The plugin measures streamed decode windows separately from tool calls, user waits, delegation, and prompt processing. When a provider reports usage, the displayed token counts are exact. Otherwise the plugin estimates tokens from streamed characters, marks estimates with `≈`, and learns a chars-per-token ratio per model. Reasoning models that report thinking outside output are detected and shown separately.
 
-Options live under Settings → Plugins → Turn speed: what the pill leads with
-(live estimate, decode-window average, or whole-turn rate, switchable from the
-popover), smoothing window for the live number, token format, whether the pill
-carries the cache hit rate, idle-pill visibility, and a manual chars/token
-override. Prompt processing speed is an opt-in beta: Paseo reports no prefill
-timing, so its rate divides only the tokens the model had to compute over a
-window this plugin timed — a floor wherever queueing is real — and it refuses the
-number for a window that measured a queue or a cache load, or that is not exactly
-one model call reading one prompt. With the option off, the prefill row prints no
-prompt rate at all. Requires Paseo 0.21 or later;
-see the README for installing from GitHub or npm.
-Turns are observed live; history from before a plugin reload is not
-reconstructed. Subagents keep their own pills, but the parent also knows about
-them: time delegated to running subagents is excluded from the parent's
-whole-turn rate, its pill grows a `· N sub` badge, and for Paseo-native child
-agents the popover adds a per-subagent breakdown with a combined team rate.
-Subagent replies count as the parent's input tokens, never its output.
+The default interface language is Simplified Chinese. Settings > Plugins > Turn speed provides an English/Simplified Chinese selector, pill basis (live, decode-window, or whole-turn), smoothing window, token format, cache-hit badge, idle visibility, manual calibration, plausibility limits, prompt-processing beta, and diagnostics.
+
+Prompt processing speed is optional. Paseo does not provide provider-side prefill timing, so the plugin's window also includes queueing and network time; the value is a lower bound on hosted providers. A rate is shown only when one window corresponds to one model call reading one prompt. Cache-served prompts are reported as cache load rather than model throughput.
+
+The plugin observes turns live and does not reconstruct history from before activation or reload. Subagents keep their own pills. A parent excludes delegated time from its rates and shows running subagents; Paseo-native child agents also receive a per-agent and combined team breakdown. Subagent replies count as parent input tokens.
+
+The plugin reads agent timeline events and usage snapshots supplied by Paseo. It does not send prompts or tool results to an external service, install software at runtime, or require accounts, tokens, or network access beyond the Paseo host.
+
+Requires Paseo 0.21.0 or later.

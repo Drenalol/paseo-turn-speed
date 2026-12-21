@@ -1,7 +1,18 @@
 {
   "id": "turn-speed",
+  "name": "Turn speed",
   "description": "Live decode tok/s, prefill/TTFT, and a token breakdown for every agent turn, right in the composer.",
   "icon": "assets/icon.png",
+  "media": [
+    "images/desktop-pill-live.png",
+    "images/desktop-popover.png"
+  ],
+  "translations": {
+    "zh-CN": {
+      "name": "速度监视",
+      "description": "在输入区实时显示每个代理回合的解码速度、首字延迟和令牌明细。"
+    }
+  },
   "requirements": {
     "paseo": ">=0.21.0"
   }

@@ -7,6 +7,8 @@ export const preferences = defineSettings({
   scope: "host",
   version: 1,
   schema: z.object({
+    /** Interface language. Chinese is the default for new installations. */
+    language: z.enum(["zh-CN", "en"]).default("zh-CN"),
     /** Smoothing window for the live tok/s number, in seconds. */
     liveWindowSec: z.union([z.literal(1), z.literal(2), z.literal(5)]).default(2),
     /** What the pill leads with, while running and after the turn. */
